@@ -1,0 +1,73 @@
+.github/workflows/deploy.yml
+  s_d28107d43b73d5::t_59d3f0e6a6f143 1-41
+README.md
+  s_d28107d43b73d5::t_5355e27de4a3ff 1-62
+package-lock.json
+  s_d28107d43b73d5::t_a33411cf56e507 1-2503
+package.json
+  s_d28107d43b73d5::t_52542219125adb 1-28
+public/models/slimsam/LICENSE.txt
+  s_d28107d43b73d5::t_764ce3e24dfd67 1-55
+src/components/ClosetPage.tsx
+  s_d28107d43b73d5::t_2a5efaeddccaa4 1-322
+src/components/Figure.tsx
+  s_d28107d43b73d5::t_844a2e272421f6 1-241
+src/components/PhotoPicker.tsx
+  s_d28107d43b73d5::t_f43ef03a6f5cd9 1-270
+src/data.ts
+  s_d28107d43b73d5::t_aa22f7fb7b7a18 1-228
+src/main.tsx
+  s_d28107d43b73d5::t_300a4880978cf0 1-14
+src/photo.test.ts
+  s_d28107d43b73d5::t_83274aea3effbf 1-118
+src/photo.ts
+  s_d28107d43b73d5::t_448b3c94b1b600 1-281
+src/segment.ts
+  s_d28107d43b73d5::t_b3cb831746218e 1-112
+src/segment.worker.ts
+  s_d28107d43b73d5::t_f2a40d8bcd575a 1-59
+src/shapes.ts
+  s_d28107d43b73d5::t_e0dac8421618db 1-360
+src/styles.css
+  s_d28107d43b73d5::t_496aa5f17a0bdf 1-1101
+src/three/assemble.ts
+  s_d28107d43b73d5::t_f003aadbc6fb77 1-142
+src/three/cloth.ts
+  s_d28107d43b73d5::t_8131dd6068ccac 1-245
+src/three/figure.ts
+  s_d28107d43b73d5::t_599a8fcbbac74f 1-153
+src/three/mannequin.ts
+  s_d28107d43b73d5::t_02bb88d33be572 1-307
+src/three/photoCloth.test.ts
+  s_d28107d43b73d5::t_85551d87daa58d 1-45
+src/three/photoCloth.ts
+  s_d28107d43b73d5::t_06dd6b879e90b5 1-259
+src/three/relief.ts
+  s_d28107d43b73d5::t_a0c252cc16e389 1-487
+src/three/solid.test.ts
+  s_d28107d43b73d5::t_c554b27a02c63b 1-315
+src/three/solid.ts
+  s_d28107d43b73d5::t_5375b4cef0ac9d 1-837
+src/three/trims.ts
+  s_d28107d43b73d5::t_808333b47eabf1 1-615
+src/types.ts
+  s_d28107d43b73d5::t_a76de2ee7889b6 1-82
+vite.config.ts
+  s_d28107d43b73d5::t_e728237d7ef642 1-16
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.3",
+  "base_commit_sha": "077f905c97d01f0601f1124ba8d38ffc36f7ed72",
+  "prompts": {},
+  "sessions": {
+    "s_d28107d43b73d5": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "24d40360-579a-41b3-b877-f2f41a07f8ed",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "SoullesS712 <87058017+SoullesS712@users.noreply.github.com>"
+    }
+  }
+}
