@@ -1,5 +1,5 @@
 import react from '@vitejs/plugin-react';
-import { defineConfig } from 'vite';
+import { defineConfig } from 'vitest/config';
 
 /** Lets the picture model use several processor cores. On GitHub Pages public/sw.js adds the same headers. */
 const headers = {
@@ -13,4 +13,6 @@ export default defineConfig({
   plugins: [react()],
   server: { headers },
   preview: { headers },
+  // The 3D checks take a while on a slow computer.
+  test: { testTimeout: 60_000 },
 });

@@ -1,5 +1,5 @@
 import type { Body } from '../body';
-import { drawTop, necklineOf } from '../shapes';
+import { drawTop, has, isBare, necklineOf, shapeOf } from '../shapes';
 import type { ButtonState, Garment } from '../types';
 import {
   curve,
@@ -38,19 +38,22 @@ const topOf = (body: Body) => -body.y.neck - body.height * 0.006;
 const arc = (count: number) => Array.from({ length: count + 1 }, (_, i) => (i / count) * (Math.PI / 2));
 
 /** What is sewn around the neck. */
-const styleOf = ({ kind, neck }: Garment) => {
-  if (neck) return neck;
+const styleOf = (garment: Garment): 'collar' | 'lapel' | 'high' | 'hood' | 'bare' | 'round' => {
+  const { kind, neck } = garment;
+  if (isBare(garment)) return 'bare';
+  if (neck === 'collar' || neck === 'lapel' || neck === 'high' || neck === 'hood') return neck;
+  if (neck) return 'round';
   if (kind === 'shirt') return 'collar';
   return kind === 'outer' ? 'lapel' : 'round';
 };
 const isOpen = ({ garment, button }: Cut) =>
-  button === 'open' && garment.buttons && garment.kind !== 'dress' && !garment.neck;
+  button === 'open' && garment.buttons && garment.kind !== 'dress' && !isBare(garment);
 
 /** Where the two ends of a collar sit on the chest, right side. */
 function collarEnd({ body, garment, button, neck }: Cut): Flat {
   const s = body.height / 170;
   const top = topOf(body);
-  if (garment.kind === 'outer') return [neck - 0.3, top - 5.4 * s];
+  if (styleOf(garment) === 'lapel') return [neck - 0.3, top - 5.4 * s];
   return { closed: [0.15, top - 4.2 * s], relaxed: [2.5 * s, top - 4.6 * s], open: [3.6 * s, top - 4.6 * s] }[
     button
   ] as Flat;
@@ -74,12 +77,17 @@ export function frontEdge(cut: Cut): Flat[] {
     path.push(...arc(8).map((a): Flat => [x + (neck.x - x) * Math.cos(a), top - (top - y) * Math.sin(a)]));
   } else if (neck.vee) {
     path.push([neck.x * 0.97, top], [neck.x * 0.6, top - neck.depth * 0.42]);
+  } else if (neck.square) {
+    path.push([neck.x * 0.97, top], [neck.x * 0.93, top - neck.depth], [0, top - neck.depth]);
+    return path;
   } else {
-    return arc(20).map((a) => [neck.x * 0.97 * Math.cos(a), top - neck.depth * Math.sin(a)]);
+    const round = arc(20).map((a): Flat => [neck.x * 0.97 * Math.cos(a), top - neck.depth * Math.sin(a)]);
+    if (!isOpen(cut)) return round;
+    path.push(...round.filter(([x]) => x > body.half.bust * 0.26));
   }
   if (isOpen(cut)) {
     path.push([body.half.bust * 0.26, -body.y.bust], [body.half.waist * 0.36, hem]);
-  } else if (button !== 'closed' || garment.kind !== 'shirt') {
+  } else if (button !== 'closed' || style === 'lapel' || garment.kind !== 'shirt') {
     path.push([0, top - neck.depth]);
   }
   return path;
@@ -88,15 +96,16 @@ export function frontEdge(cut: Cut): Flat[] {
 /** Right edge of the neck at the back, from the side to the centre. */
 export function backEdge({ body, garment, button, neck: x }: Cut): Flat[] {
   const neck = { ...necklineOf(body, garment, button), x };
-  if (garment.neck === 'bare') return frontEdge({ body, garment, button, neck: x, hem: 0 });
-  const collared = ['collar', 'lapel', 'high'].includes(styleOf(garment));
+  if (isBare(garment)) return frontEdge({ body, garment, button, neck: x, hem: 0 });
+  const collared = ['collar', 'lapel', 'high', 'hood'].includes(styleOf(garment));
   const depth = collared ? 0.3 : Math.min(neck.depth * 0.3, 2.5);
   return arc(14).map((a) => [neck.x * 0.97 * Math.cos(a), topOf(body) - depth * Math.sin(a)]);
 }
 
 /** Right armhole of a sleeveless top, from above the shoulder down to the side. */
 export function armhole({ body, garment, button }: Cut): Flat[] {
-  const strap = Math.min(body.half.shoulder * 0.55, necklineOf(body, garment, button).x + 3.4);
+  const wide = garment.neck === 'halter' ? 1 : 3.4;
+  const strap = Math.min(body.half.shoulder * 0.55, necklineOf(body, garment, button).x + wide);
   const pit = -body.y.bust + body.height * 0.018;
   const top = topOf(body);
   const [a, b, c]: Flat[] = [
@@ -281,7 +290,7 @@ function collarCut(cut: Cut): CollarCut {
   const top = topOf(body);
   const neck = cut.neck - 1.2;
   const end = collarEnd(cut);
-  if (garment.kind === 'outer') {
+  if (styleOf(garment) === 'lapel') {
     return {
       end,
       stand: [2.2 * s, 1.9 * s, 0.5 * s],
@@ -410,16 +419,77 @@ function rollLine(cut: Cut, count: number): Flat[] {
   return resample([...edge.filter(([, at]) => at <= y + 0.01 && at > low[1] + 0.5), low], count);
 }
 
-/** A collar that stands up around the neck, as on a zipped jacket or a hood pulled close. */
+/** A hood that lies on the back, open towards the front. */
+function hoodMesh(cut: Cut, trunk: Solid): Mesh {
+  const { body, neck } = cut;
+  const s = body.height / 170;
+  const top = topOf(body);
+  const front = frontEdge({ ...cut, button: 'closed' });
+  const low = front[front.length - 1][1];
+  const axis = trunk.section(top).z;
+  const surface = probe(trunk, true);
+  const gap = isOpen(cut) ? 0.5 : 0.015;
+  const STEPS = 72;
+  const ROWS = 16;
+  const columns = Array.from({ length: STEPS + 1 }, (_, i) => {
+    // Starts and ends at the front, where the two sides meet.
+    const turn = gap + (i / STEPS) * (Math.PI * 2 - gap * 2);
+    const forward = Math.cos(turn);
+    const back = (1 - forward) / 2;
+    const spot: Flat = [neck * Math.sin(turn), forward > 0 ? top - (top - low) * forward : top + 0.3 * forward];
+    const root = place(trunk, spot, forward < 0);
+    const away = unit([root[0], 0, root[2] - axis]);
+    const rise = curve([
+      [0, 0],
+      [0.22, (1.8 + 3 * back) * s],
+      [0.42, (2.3 + 3.2 * back) * s],
+      [0.7, (0.6 - 4.4 * back) * s],
+      [1, (-2.2 - 11 * back ** 1.6) * s],
+    ]);
+    const out = curve([
+      [0, 0],
+      [0.22, 0.5 * s],
+      [0.42, (1.6 + 2.2 * back) * s],
+      [0.7, (3 + 4.4 * back) * s],
+      [1, (2.6 + 2.4 * back) * s],
+    ]);
+    return Array.from({ length: ROWS + 1 }, (_row, row): Vector => {
+      const t = row / ROWS;
+      const point = sum([root[0], root[1] + rise(t), root[2]], away, out(t));
+      return t < 0.3 ? point : settle(surface, point, t === 1 ? 0.1 : 0.45, true);
+    });
+  });
+  return sheet(columns[0].map((_, row) => columns.map((column) => column[row])));
+}
+
+/** Thin straps from the upper edge of the front over the shoulder to the back. */
+function strapMesh(cut: Cut, trunk: Solid): Mesh {
+  const { body, garment, button } = cut;
+  const level = topOf(body) - necklineOf(body, garment, button).depth;
+  const x = Math.min(body.half.bust * 0.52, body.half.shoulder * 0.6);
+  const crest = ridge(trunk, x);
+  const steps = Array.from({ length: 13 }, (_, i) => level - 0.4 + ((crest - level + 0.4) * i) / 12);
+  const line = [
+    ...steps.map((y) => place(trunk, [x, y])),
+    ...steps
+      .slice(0, -1)
+      .reverse()
+      .map((y) => place(trunk, [x, y], true)),
+  ];
+  return band(probe(trunk, true), relax(line, 2), 0.9, 0.16);
+}
+
+/** A collar that stands up around the neck, as on a zipped jacket or a turtleneck. */
 function standMesh(cut: Cut, trunk: Solid): Mesh {
   const { body, neck } = cut;
   const s = body.height / 170;
   const top = topOf(body);
-  const front = frontEdge(cut);
+  const front = frontEdge({ ...cut, button: 'closed' });
   const low = front[front.length - 1][1];
   const STEPS = 60;
-  const rise = 5 * s;
-  const around = Array.from({ length: STEPS + 1 }, (_, i) => (i / STEPS) * Math.PI * 2);
+  const rise = (shapeOf(cut.garment).stand ?? 5) * s;
+  const gap = isOpen(cut) ? 0.62 : 0;
+  const around = Array.from({ length: STEPS + 1 }, (_, i) => gap + (i / STEPS) * (Math.PI * 2 - gap * 2));
   const ring = around.map((turn) => {
     const forward = Math.cos(turn);
     const spot: Flat = [neck * Math.sin(turn), forward > 0 ? top - (top - low) * forward : top + 0.3 * forward];
@@ -482,15 +552,16 @@ function lapelMesh(cut: Cut, trunk: Solid): Edged {
 /** Small raised discs along the front. */
 export function buttonSpots(cut: Cut, tucked: boolean): Flat[] {
   const { body, garment, button, hem } = cut;
-  if (!garment.buttons) return [];
+  if (!garment.buttons || has(garment, 'zip') || has(garment, 'biker')) return [];
   const s = body.height / 170;
   const spots = drawTop(body, garment, button, tucked).buttons.map(({ x, y }): Flat => [x, -y]);
+  if (has(garment, 'double')) return spots;
   if (isOpen(cut)) {
     const edge = frontEdge(cut);
     const at = curve(edge.slice(-2).map(([x, y]): [number, number] => [y, x]));
     return spots.map(([, y]) => [at(y) + 1.4, y]);
   }
-  if (garment.kind === 'outer') return spots.filter((_, i) => i % 2 === 0 && i < 4);
+  if (styleOf(garment) === 'lapel') return spots.filter((_, i) => i % 2 === 0 && i < 4);
   const first: Flat[] = garment.kind === 'shirt' && button === 'closed' ? [[0, topOf(body) - 3.6 * s]] : [];
   return [...first, ...spots.filter(([, y]) => y > hem + 2)];
 }
@@ -522,8 +593,24 @@ export interface Trims {
   /** Right edges that lie on the front of the garment, as flat lines. Cloth is darker along them. */
   edges: Flat[][];
   /** Made of the same cloth as the garment. Paired ones are the right half. */
-  cloth: { mesh: Mesh; paired: boolean }[];
+  cloth: { mesh: Mesh; paired: boolean; facing?: boolean }[];
   buttons: Mesh[];
+}
+
+/** Turns the triangles of a trim so that it faces away from the body. Light and shadows depend on it. */
+function facing(mesh: Mesh, surface: Probe): Mesh {
+  const { positions, front } = mesh;
+  let total = 0;
+  for (let at = 0; at < front.length; at += 3 * 7) {
+    const [a, b, c] = [0, 1, 2].map(
+      (k) => Array.from(positions.subarray(front[at + k] * 3, front[at + k] * 3 + 3)) as Vector,
+    );
+    const { out } = surface(...mix(a, b, 0.5));
+    const turn = cross(sum(b, a, -1), sum(c, a, -1));
+    total += turn[0] * out[0] + turn[1] * out[1] + turn[2] * out[2];
+  }
+  if (total >= 0) return mesh;
+  return { ...mesh, front: front.map((_, i) => front[i - (i % 3) + [0, 2, 1][i % 3]]) };
 }
 
 /** Everything that is sewn onto a top. */
@@ -534,28 +621,43 @@ export function trimsOf(cut: Cut, whole: Solid, tucked: boolean): Trims {
   const surface = garment.sleeve === 'none' ? joined(trunk, true) : probe(trunk, true);
   const cloth: Trims['cloth'] = [];
   const edges: Flat[][] = [];
-  const single = (mesh: Mesh) => cloth.push({ mesh, paired: false });
-  const pair = (mesh: Mesh) => cloth.push({ mesh, paired: true });
+  const single = (mesh: Mesh, lapel = false) =>
+    cloth.push({ mesh: facing(mesh, surface), paired: false, facing: lapel });
+  const pair = (mesh: Mesh, lapel = false) => cloth.push({ mesh: facing(mesh, surface), paired: true, facing: lapel });
   const style = styleOf(garment);
   const edge = frontEdge(cut);
 
-  if (style === 'high') {
-    single(standMesh(cut, trunk));
+  /** The edges of an open front, where it is not covered by a collar. */
+  const openEdges = (width: number) => {
+    const line = resample(edge, 70).map((spot) => place(trunk, spot));
+    // Padding bulges, so its edge lies higher.
+    pair(along(band(probe(trunk, true), line, width, has(garment, 'quilt') ? 0.9 : 0.12)));
+  };
+
+  if (style === 'high' || style === 'hood') {
+    single(style === 'high' ? standMesh(cut, trunk) : hoodMesh(cut, trunk));
+    if (isOpen(cut)) openEdges(1.2);
   } else if (style === 'collar' || style === 'lapel') {
     const collar = collarMesh(cut, trunk);
-    single(collar.mesh);
+    single(collar.mesh, style === 'lapel');
     edges.push(collar.edge);
-    if (garment.kind === 'outer') {
+    if (style === 'lapel') {
       const lapel = lapelMesh(cut, trunk);
-      pair(along(lapel.mesh));
+      pair(along(lapel.mesh), true);
       edges.push(lapel.edge);
     }
     const [, y] = collarEnd(cut);
     const below = edge.filter(([, at]) => at <= y + 0.01);
     if (below.length > 1) {
       const line = resample(below, isOpen(cut) ? 60 : 16).map((spot) => place(trunk, spot));
-      pair(along(band(probe(trunk, true), line, garment.kind === 'outer' ? 0.5 : 2.6, 0.12)));
+      pair(along(band(probe(trunk, true), line, style === 'lapel' ? 0.5 : 2.6, 0.12)));
     }
+  } else if (isOpen(cut)) {
+    const width = garment.kind === 'knit' || has(garment, 'rib') ? 2.6 : 1.2;
+    const behind = over(trunk, backEdge(cut)).map((spot) => place(trunk, spot, true));
+    const down = over(trunk, resample(edge, 70)).map((spot) => place(trunk, spot));
+    // The middle of the back is an end of this line, so the two halves meet there.
+    pair(band(surface, [...behind.reverse(), ...down.slice(1)], width, 0.2, true));
   } else {
     const width =
       { tee: 1.7, knit: 2.4, tank: 0.9, dress: 0.7 }[garment.kind as 'tee' | 'knit' | 'tank' | 'dress'] ?? 1;
@@ -574,6 +676,7 @@ export function trimsOf(cut: Cut, whole: Solid, tucked: boolean): Trims {
     single(band(surface, [...line, line[0], line[1]], width, garment.kind === 'knit' ? 0.3 : 0.16, true));
   }
 
+  if (garment.neck === 'straps') pair(strapMesh(cut, trunk));
   if (garment.sleeve === 'none' && style !== 'bare') {
     const path = over(trunk, armhole(cut));
     const front = path.map((spot) => place(trunk, spot));

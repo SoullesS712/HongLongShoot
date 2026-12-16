@@ -1,12 +1,28 @@
 import type { Body } from '../body';
-import { cutAt } from '../geometry';
-import { EASE, easeOf, hemHalfOf, necklineOf, skirtHalf, topHem, trouserLegs, waistOf } from '../shapes';
+import { curve } from '../geometry';
+import {
+  bodiceOf,
+  EASE,
+  easeOf,
+  has,
+  hemHalfOf,
+  necklineOf,
+  shapeOf,
+  skirtHem,
+  skirtSteps,
+  sleeveLine,
+  topHem,
+  trouserLegs,
+  waistOf,
+} from '../shapes';
 import type { ButtonState, Garment } from '../types';
 
 /*
  * The 3D figure is built from the same centimetres as the 2D one: stacks of rounded rings whose widths come from
  * the 2D outlines, with depth added. Here y points up and z points at the viewer. Nothing in this file needs three.js.
  */
+
+export { curve };
 
 export interface Ring {
   x: number;
@@ -55,37 +71,6 @@ export interface Solid {
 
 const SEGMENTS = 72;
 export const SQUARE = 0.92;
-
-/** Smooth curve through points that never overshoots them (monotone cubic). */
-export function curve(points: [number, number][]): (at: number) => number {
-  const sorted = [...points].sort((a, b) => a[0] - b[0]);
-  const xs = sorted.map((point) => point[0]);
-  const ys = sorted.map((point) => point[1]);
-  const last = xs.length - 1;
-  const slopes = xs.slice(0, last).map((x, i) => (ys[i + 1] - ys[i]) / (xs[i + 1] - x || 1e-6));
-  const tangents = xs.map((_, i) => {
-    if (i === 0) return slopes[0];
-    if (i === last) return slopes[last - 1];
-    if (slopes[i - 1] * slopes[i] <= 0) return 0;
-    return (2 * slopes[i - 1] * slopes[i]) / (slopes[i - 1] + slopes[i]);
-  });
-  return (at) => {
-    if (at <= xs[0]) return ys[0];
-    if (at >= xs[last]) return ys[last];
-    let i = 0;
-    while (at > xs[i + 1]) i += 1;
-    const width = xs[i + 1] - xs[i];
-    const t = (at - xs[i]) / width;
-    const t2 = t * t;
-    const t3 = t2 * t;
-    return (
-      ys[i] * (2 * t3 - 3 * t2 + 1) +
-      tangents[i] * width * (t3 - 2 * t2 + t) +
-      ys[i + 1] * (3 * t2 - 2 * t3) +
-      tangents[i + 1] * width * (t3 - t2)
-    );
-  };
-}
 
 export const bell = (distance: number, spread: number) => Math.exp(-((distance / spread) ** 2));
 
@@ -288,9 +273,11 @@ export function build(solid: Solid): Mesh {
   const front: number[] = [];
   const back: number[] = [];
   const addRow = (y: number, inwards = 0, up = 0) => {
-    const ring = section(y);
+    // Cloth turned in at a flared hem follows the flare.
+    const at = Math.max(y, y + up);
+    const ring = section(at);
     for (let step = 0; step < SEGMENTS; step++) {
-      const point = pointAt(solid, y, (step / SEGMENTS) * Math.PI * 2);
+      const point = pointAt(solid, at, (step / SEGMENTS) * Math.PI * 2);
       const keep = inwards ? 1 - inwards / Math.max(1, Math.hypot(point.x - ring.x, point.z - ring.z)) : 1;
       positions.push(ring.x + (point.x - ring.x) * keep, y + up, ring.z + (point.z - ring.z) * keep);
       flat.push(point.flat, y);
@@ -411,7 +398,8 @@ function torsoDetail(body: Body): Solid['push'] {
 
 export const torsoSolid = (body: Body): Solid => ({
   section: torsoSection(body),
-  from: -body.y.waist,
+  // Reaches into the waistband, so no gap shows under a cropped top.
+  from: -body.y.waist - 2.5,
   to: -body.y.chin + 5,
   rows: 84,
   cloth: false,
@@ -547,6 +535,20 @@ export function swell(ripple: Solid['ripple'], y: number): number {
   return most;
 }
 
+/** Ruffles stand out towards their lower edge; quilting bulges between its seams. */
+function layered(garment: Garment, top: number, hem: number): (y: number) => number {
+  const { tiers = 0 } = shapeOf(garment);
+  const quilt = has(garment, 'quilt');
+  return (y) => {
+    const down = ((top - y) / (top - hem)) * tiers;
+    const ruffle = tiers && y < top ? 0.015 + 0.085 * (Math.max(0, down) % 1) ** 0.8 : 0;
+    return ruffle + (quilt ? 0.045 * Math.sqrt(Math.abs(Math.sin((y * Math.PI) / QUILT))) : 0);
+  };
+}
+
+/** Distance between the seams of a padded jacket, in cm. */
+export const QUILT = 8;
+
 /** Pushes a garment outside what is worn beneath it, even where its own folds dip inwards. */
 function over(own: Section, under: Section, gap: number, depth: number, ripple?: Solid['ripple']): Section {
   return remember((y) => {
@@ -557,6 +559,19 @@ function over(own: Section, under: Section, gap: number, depth: number, ripple?:
     // Cloth keeps the depth of the body under it, plus the same extra room it has at the sides.
     const hd = Math.max((below.hd + gap) / dip, below.hd + (hw - below.hw) * depth);
     return { x: below.x, z: below.z, hw, hd, bump: Math.max(ring.bump, below.bump) };
+  });
+}
+
+/** The same shape, moved out only where it would touch what is beneath it. */
+function outside(own: Section, under: Section, gap: number, ripple: Solid['ripple']): Section {
+  return remember((y) => {
+    const [ring, below, dip] = [own(y), under(y), 1 - swell(ripple, y)];
+    return {
+      ...ring,
+      hw: Math.max(ring.hw, (below.hw + gap) / dip),
+      hd: Math.max(ring.hd, (below.hd + gap) / dip),
+      bump: Math.max(ring.bump, below.bump),
+    };
   });
 }
 
@@ -601,7 +616,7 @@ export function legsEnvelope(leg: Solid): Pick<Solid, 'section' | 'from' | 'to'>
 }
 
 /** Cloth bridges hollows such as a tight waistband instead of following them. Never tighter than what it covers. */
-function drape(under: Section, below: number): Section {
+function drape(under: Section, below: number, reach = 7): Section {
   const known = new Map<string, Ring>();
   const cached = (key: string, make: () => Ring): Ring => {
     const ring = known.get(key) ?? make();
@@ -621,7 +636,7 @@ function drape(under: Section, below: number): Section {
   // Worked out at whole centimetres and blended in between, so the cloth has no steps.
   const smooth = (middle: number) =>
     cached(`${middle}`, () => {
-      const size = Math.round(Math.min(7, Math.max(0, (below - middle) / 2)));
+      const size = Math.round(Math.min(reach, Math.max(0, (below - middle) / 2)));
       const ring = { ...under(middle), hw: 0, hd: 0 };
       for (let at = middle - size; at <= middle + size; at++) {
         const wide = widest(at, size);
@@ -641,6 +656,25 @@ function drape(under: Section, below: number): Section {
       hd: Math.max(ring.hd, a.hd + (b.hd - a.hd) * share),
     };
   };
+}
+
+/** Takes the kinks out of cloth where one rule for its width takes over from another. */
+function even(section: Section, from: number, to: number): Section {
+  const WEIGHTS = [1, 3, 4, 3, 1];
+  const known = remember(section);
+  return remember((y) => {
+    const ring = known(y);
+    const share = Math.min(1, Math.max(0, (to - y) / 3), Math.max(0, (y - from) / 4));
+    if (share === 0) return ring;
+    const mean = { ...ring, hw: 0, hd: 0, bump: 0 };
+    WEIGHTS.forEach((weight, i) => {
+      const near = known(Math.min(to, Math.max(from, Math.round((y + (i - 2) * 2.2 * share) * 4) / 4)));
+      mean.hw += (near.hw * weight) / 12;
+      mean.hd += (near.hd * weight) / 12;
+      mean.bump += (near.bump * weight) / 12;
+    });
+    return mean;
+  });
 }
 
 export interface TopOptions {
@@ -670,16 +704,19 @@ export function topSolid(body: Body, garment: Garment, { button, tucked, under, 
     { y: y('shoulder') - 1.5, hw: half.shoulder * 0.82 + 0.8 },
     { y: y('bust') + h * 0.03, hw: bust },
     { y: y('bust'), hw: bust, bump: bustBump },
-    { y: y('waist') + (tucked ? 6 : 0), hw: waist, bump: dress ? 0 : bustBump * swing },
   ];
+  if (!dress) keys.push({ y: y('waist') + (tucked ? 6 : 0), hw: waist, bump: bustBump * swing });
   if (dress) {
-    const hemHalf = skirtHalf(body, garment, -hem);
-    keys.push({ y: y('hip'), hw: half.hip + ease, bump: 0 }, { y: hem, hw: hemHalf, bump: 0 });
+    const down = [...bodiceOf(body, garment, -hem), ...skirtSteps(body, garment, -hem)];
+    keys.push(...down.map(([at, hw]) => ({ y: -at, hw, bump: 0 })));
   } else if (tucked) {
     const band = half.waist + 0.5;
     keys.push({ y: y('waist') + 0.5, hw: band, bump: 0 }, { y: hem, hw: band, bump: 0 });
   } else {
-    keys.push({ y: hem, hw: hemHalfOf(body, garment, -hem), bump: bustBump * swing * 0.8 });
+    const hw = hemHalfOf(body, garment, -hem);
+    // Ribbing draws the cloth in, which blouses above it.
+    if (has(garment, 'rib')) keys.push({ y: hem + 5.5, hw: hw + 2.4 });
+    keys.push({ y: hem, hw, bump: bustBump * swing * 0.8 });
   }
   const loose = { slim: 0.004, regular: 0.009, loose: 0.016 }[garment.fit];
   const calm = curve([
@@ -689,19 +726,36 @@ export function topSolid(body: Body, garment: Garment, { button, tucked, under, 
     [y('bust'), 0.25],
     [top, 0],
   ]);
-  const flow = dress
-    ? curve([
-        [hem, garment.fit === 'slim' ? 0.008 : 0.035],
-        [y('waist'), 0],
-      ])
-    : () => 0;
+  const { folds, tiers, raise = 0 } = shapeOf(garment);
+  const [count, depth] = folds ?? [12, garment.fit === 'slim' ? 0.008 : 0.035];
+  const seam = y('waist') + (raise > 0 ? (y('bust') - y('waist')) * raise : (y('waist') - y('hip')) * raise);
+  const flow =
+    (dress || folds) && hem < seam - 1
+      ? curve([
+          [hem, depth],
+          [seam, 0],
+        ])
+      : () => 0;
+  const stacked = layered(garment, dress && raise === 0 ? top - h * 0.1 : seam, hem);
   const ripple = (at: number, angle: number) =>
-    loose * calm(at) * Math.sin(angle * 5 + at * 0.16) + flow(at) * (at < y('waist') ? Math.cos(angle * 12) : 0);
+    loose * calm(at) * Math.sin(angle * 5 + at * 0.16) +
+    flow(at) * (at < seam ? Math.cos(angle * count) : 0) +
+    stacked(at);
+  // A fitted waist follows the body instead of hanging across it.
+  const snug = Math.round(7 - 5 * (shapeOf(garment).waist ?? 0));
+  const own = over(
+    sectionOf(keys),
+    tucked ? under : drape(dress ? hanging(under, body) : under, y('bust'), snug),
+    gap,
+    dress ? 1 : 0.85,
+    ripple,
+  );
   return {
-    section: over(sectionOf(keys), tucked ? under : drape(under, y('bust')), gap, dress ? 1 : 0.85, ripple),
+    // Smoothing may draw the cloth in a little, but never into what is worn beneath it.
+    section: tucked ? own : outside(even(own, hem, y('bust') + 4), under, gap * 0.8, ripple),
     from: hem,
     to: top,
-    rows: 72,
+    rows: tiers || has(garment, 'quilt') ? 132 : 72,
     cloth: true,
     lip: !tucked,
     ripple,
@@ -725,19 +779,27 @@ export function sleeveSolid(body: Body, garment: Garment, extra: number, below?:
   if (garment.sleeve === 'none') return undefined;
   const long = garment.sleeve === 'long';
   const ease = EASE[garment.fit] * 0.55 + extra;
-  const [shoulder, , elbow] = body.arm;
-  const reach = garment.fit === 'loose' ? 0.85 : 0.6;
-  const line = long ? body.arm : cutAt(body.arm, shoulder.y + (elbow.y - shoulder.y) * reach);
+  const [, , elbow] = body.arm;
+  const line = sleeveLine(body, garment);
+  const { arm: rooms } = shapeOf(garment);
+  const ribbed = long && !rooms && has(garment, 'rib');
   const arm = sectionOf(armKeys(body));
   const keys = line.map((point, i) => {
     const ring = arm(-point.y);
-    const room = ease * (i === 0 ? 0.55 : 1) + (i === line.length - 1 && !long ? 0.6 : 0);
+    const last = i === line.length - 1;
+    const own = ease * (i === 0 ? 0.55 : 1) + (last && !long && !rooms ? 0.6 : 0);
+    const room = (ribbed && last ? 0.5 : own) + point.room;
     return { y: -point.y, x: ring.x, z: ring.z, hw: ring.hw + room, hd: ring.hd + room, bump: 0 };
   });
   const end = keys[keys.length - 1].y;
   const folds = garment.fit === 'slim' ? 0.012 : 0.028;
+  if (ribbed) keys.splice(-1, 0, { ...keys[keys.length - 2], y: end + 5, hw: keys[keys.length - 2].hw * 0.94 });
+  const gathered = rooms ? 0.035 * Math.min(1, Math.max(...rooms.map(([, room]) => room)) / 4) : 0;
+  const stacked = has(garment, 'quilt') ? layered(garment, 0, -1) : () => 0;
   const ripple = (y: number, angle: number) =>
-    long ? folds * bell(y + elbow.y, 12) * Math.sin(y * 0.95 + Math.cos(angle) * 1.6) : 0;
+    (long ? folds * bell(y + elbow.y, 12) * Math.sin(y * 0.95 + Math.cos(angle) * 1.6) : 0) +
+    gathered * Math.cos(angle * 9) +
+    stacked(y);
   const own = sectionOf(keys);
   const section = below ? over(own, worn(own, below), 0.7, 1, ripple) : own;
   const joint = { ...keys[0], ...section(keys[0].y) };
@@ -745,7 +807,7 @@ export function sleeveSolid(body: Body, garment: Garment, extra: number, below?:
     section: dome(joint, section),
     from: end,
     to: joint.y + joint.hw * DOME,
-    rows: long ? 60 : 30,
+    rows: has(garment, 'quilt') ? 96 : long ? 60 : 30,
     cloth: true,
     capTop: true,
     pattern: { x: joint.x, half: joint.hw },
@@ -755,41 +817,49 @@ export function sleeveSolid(body: Body, garment: Garment, extra: number, below?:
 }
 
 export function skirtSolid(body: Body, garment: Garment, under: Section): Solid {
-  const { half, height: h } = body;
+  const { half } = body;
   const top = -body.y.waist - 0.6;
-  const hem = h * (1 - { short: 0.63, regular: 0.8, long: 0.925 }[garment.length]);
+  const hem = -skirtHem(body, garment);
   const ease = EASE[garment.fit] * 0.6 + 0.3;
-  const hemHalf = skirtHalf(body, garment, -hem);
   const section = sectionOf([
     { y: top, hw: half.waist + 0.9 },
     { y: (top - body.y.hip) / 2, hw: (half.waist + half.hip + ease) / 2 + 1 },
     { y: -body.y.hip, hw: half.hip + ease },
-    { y: hem, hw: hemHalf },
+    ...skirtSteps(body, garment, -hem).map(([at, hw]) => ({ y: -at, hw })),
   ]);
-  const pleats = { slim: 0, regular: 8, loose: 24 }[garment.fit];
-  const deep = { slim: 0, regular: 0.035, loose: 0.032 }[garment.fit];
+  const { folds, tiers } = shapeOf(garment);
+  const pleats = folds?.[0] ?? { slim: 0, regular: 8, loose: 24 }[garment.fit];
+  const deep = folds?.[1] ?? { slim: 0, regular: 0.035, loose: 0.032 }[garment.fit];
+  const stacked = layered(garment, top, hem);
   const open = curve([
     [hem, 1],
     [-body.y.hip, 0.35],
     [top, 0],
   ]);
-  const ripple = (y: number, angle: number) => deep * open(y) * Math.cos(angle * pleats);
+  const ripple = (y: number, angle: number) => deep * open(y) * Math.cos(angle * pleats) + stacked(y);
   return {
-    section: over(section, hanging(under, -body.y.hip), 0.9, 1.05, ripple),
+    section: over(section, hanging(under, body), 0.9, 1.05, ripple),
     from: hem,
     to: top,
-    rows: 64,
+    rows: tiers ? 120 : 64,
     cloth: true,
     lip: true,
     ripple,
   };
 }
 
-/** Below the hips a skirt no longer follows the torso, which ends there. */
-const hanging =
-  (under: Section, hip: number): Section =>
-  (y) =>
-    under(Math.max(y, hip));
+/** Below the hips a skirt no longer follows the torso, which ends there, but the thighs still stand out in front. */
+function hanging(under: Section, body: Body): Section {
+  const hip = -body.y.hip;
+  const legs = legsEnvelope(legSolid(body)).section;
+  return remember((y) => {
+    const ring = under(Math.max(y, hip));
+    const share = Math.min(1, Math.max(0, (hip - y) / 4));
+    if (share === 0 || y < -body.y.ankle) return ring;
+    const leg = legs(y);
+    return { ...ring, hd: Math.max(ring.hd, ring.hd + (leg.hd + Math.abs(leg.z - ring.z) - ring.hd) * share) };
+  });
+}
 
 /** One leg of the trousers with its half of the seat, joined to the other at the centre seam. */
 export function trouserSolid(body: Body, garment: Garment, under: Section): Solid {
@@ -797,12 +867,13 @@ export function trouserSolid(body: Body, garment: Garment, under: Section): Soli
   const top = -body.y.waist - 0.6;
   const crotch = -body.y.crotch - 1;
   const ease = EASE[garment.fit] * 0.6 + 0.3;
+  const wide = shapeOf(garment).leg?.[0][1] ?? 0;
   const seat = sectionOf([
     { y: top, hw: half.waist + 0.9 },
     { y: (top - body.y.hip) / 2, hw: (half.waist + half.hip + Math.min(ease, 1.7)) / 2 + 0.6 },
     // Wide legs open up below the hips instead of standing away from them.
-    { y: -body.y.hip, hw: half.hip + Math.min(ease, 1.7) },
-    { y: crotch, hw: half.hip + Math.min(ease, 2.1) },
+    { y: -body.y.hip, hw: half.hip + Math.max(Math.min(ease, 1.7), wide * 0.6) },
+    { y: crotch, hw: half.hip + Math.max(Math.min(ease, 2.1), wide * 1.2) },
   ]);
   const { hemY, legs } = trouserLegs(body, garment);
   const leg = legSection(body);
@@ -812,9 +883,9 @@ export function trouserSolid(body: Body, garment: Garment, under: Section): Soli
     { y: -body.y.hip + 2, x: hip.x, z: hip.z, hw: hip.hw + Math.min(ease, 1.7) * 0.6, hd: hip.hd + ease * 0.8 },
     {
       y: crotch,
-      x: thigh.x + Math.min(ease, 2) * 0.4,
+      x: thigh.x + Math.max(Math.min(ease, 2) * 0.4, wide * 0.32),
       z: thigh.z,
-      hw: thigh.hw + Math.min(ease, 2) * 0.75,
+      hw: thigh.hw + Math.max(Math.min(ease, 2) * 0.75, wide * 0.9),
       hd: thigh.hd + ease * 1.1,
     },
     ...legs.map((point) => {

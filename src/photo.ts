@@ -1,4 +1,5 @@
 import { distance, hexToLab, mainColors, rgbToLab, type Lab, type Rgb } from './color';
+import { readOutline } from './outline';
 import type { GarmentPhoto } from './types';
 
 export interface ReadPhoto {
@@ -273,8 +274,15 @@ export function cutGarment(picture: HTMLCanvasElement, mask: Uint8Array): ReadPh
   canvas.height = box.bottom - box.top + 1;
   canvas.getContext('2d')?.putImageData(image, -box.left, -box.top);
   const colors = mainColors(pixels);
+  const trunk = trunkOf(mask, width, box);
+  const cropped = new Uint8Array(canvas.width * canvas.height);
+  for (let y = 0; y < canvas.height; y++) {
+    const from = (box.top + y) * width + box.left;
+    cropped.set(mask.subarray(from, from + canvas.width), y * canvas.width);
+  }
+  const outline = readOutline(cropped, canvas.width, canvas.height, trunk);
   return {
-    photo: { src: canvas.toDataURL('image/webp', 0.88), ...trunkOf(mask, width, box) },
+    photo: { src: canvas.toDataURL('image/webp', 0.88), ...trunk, outline },
     color: colors[0]?.hex ?? '#c3c6c8',
     accent: colors[1]?.hex ?? '#f6f6f3',
   };

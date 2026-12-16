@@ -3,7 +3,7 @@ import { shade } from '../color';
 import type { Light } from '../data';
 import { layersOf } from '../outfit';
 import { armOutline, bodyOutline, drawBottom, drawTop, type GarmentDrawing, shownPhoto } from '../shapes';
-import type { ButtonState, Garment, Wearing } from '../types';
+import type { ButtonState, Garment, Pattern, Wearing } from '../types';
 
 interface FigureProps {
   uid: string;
@@ -51,6 +51,16 @@ function Shading({ uid, light }: { uid: string; light?: Light }) {
   );
 }
 
+/** Size of one repeat of a pattern in cm. */
+const TILE: Record<Pattern, [number, number]> = {
+  plain: [8, 8],
+  stripe: [3.4, 8],
+  breton: [8, 4.2],
+  check: [8, 8],
+  dot: [5.6, 5.6],
+  denim: [1.4, 1.4],
+};
+
 function ClothFill({ id, garment }: { id: string; garment: Garment }) {
   const { pattern, color, accent } = garment;
   if (pattern === 'plain') return null;
@@ -58,13 +68,20 @@ function ClothFill({ id, garment }: { id: string; garment: Garment }) {
     <defs>
       <pattern
         id={id}
-        width={pattern === 'check' ? 8 : pattern === 'denim' ? 1.4 : 3.4}
-        height={pattern === 'check' ? 8 : pattern === 'denim' ? 1.4 : 8}
+        width={TILE[pattern][0]}
+        height={TILE[pattern][1]}
         patternUnits="userSpaceOnUse"
         patternTransform={pattern === 'denim' ? 'rotate(28)' : undefined}
       >
         <rect width="8" height="8" fill={color} />
         {pattern === 'stripe' && <rect width="1" height="8" fill={accent} />}
+        {pattern === 'breton' && <rect width="8" height="1.5" fill={accent} />}
+        {pattern === 'dot' && (
+          <>
+            <circle cx="1.4" cy="1.4" r="0.8" fill={accent} />
+            <circle cx="4.2" cy="4.2" r="0.8" fill={accent} />
+          </>
+        )}
         {pattern === 'denim' && <rect width="0.45" height="1.4" fill={accent} opacity="0.55" />}
         {pattern === 'check' && (
           <>

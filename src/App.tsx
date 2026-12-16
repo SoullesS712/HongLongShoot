@@ -115,8 +115,8 @@ export function App() {
           onShowSamples={setShowSamples}
           onSave={save}
           onRemove={remove}
-          onTry={(garment) => {
-            setLook(putOn(look, garment));
+          onTry={(garments) => {
+            setLook(garments.reduce(putOn, look));
             goTo('fit');
           }}
         />

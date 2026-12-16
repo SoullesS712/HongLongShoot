@@ -38,7 +38,9 @@ export function layersOf(wearing: Wearing, button: ButtonState, tuck: boolean): 
   const controlled = buttonPiece(wearing);
   const upper = dress ?? top;
   const bottom = dress ? undefined : wearing.bottom;
-  const outer = wearing.outer && { ...wearing.outer, length: 'long' as const };
+  // Styles know their own length; a plain jacket is drawn long enough to cover what is under it.
+  const outer =
+    wearing.outer && (wearing.outer.shape?.hem ? wearing.outer : { ...wearing.outer, length: 'long' as const });
   const upperButton = top && controlled === top ? button : 'relaxed';
   const outerButton = controlled === wearing.outer ? button : 'open';
   const bare = (!upper && outer) || (!dress && upper?.buttons && upperButton === 'open');

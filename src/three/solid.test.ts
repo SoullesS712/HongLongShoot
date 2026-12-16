@@ -1,8 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import { buildBody } from '../body';
+import { GROUPS, PALETTE, STYLES, cutsFor, garmentsOf } from '../catalog';
 import { applyGrade, hexToRgb } from '../color';
-import { DEFAULT_PROFILE, LIGHTS, SAMPLES, slotOf } from '../data';
+import { DEFAULT_PROFILE, LIGHTS, SAMPLES, SCENES, slotOf } from '../data';
+import { matchSets } from '../match';
 import { layersOf } from '../outfit';
+import { drawBottom, drawTop } from '../shapes';
 import type { Figure, Fit, Garment, Wearing } from '../types';
 import { assemble, cutOf, type Piece } from './assemble';
 import { balanced, RIGS } from './lights';
@@ -56,6 +59,9 @@ function slack(solid: Solid, body: Section, from: number, to: number): number {
   }
   return least;
 }
+
+/** Long checks stop for a moment now and then, or the test runner takes them for stuck. */
+const breathe = () => new Promise((resolve) => setTimeout(resolve));
 
 const of = (slot: string) => SAMPLES.filter((garment) => slotOf(garment) === slot);
 
@@ -186,7 +192,7 @@ describe('wearing several pieces', () => {
   const cuts = (garments: Garment[]) => garments.flatMap((garment) => fits.map((fit) => ({ ...garment, fit })));
   const outers = [undefined, ...cuts(of('outer').slice(0, 1)), { ...of('outer')[0], sleeve: 'short' as const }];
 
-  it('never lets an inner piece through an outer one', () => {
+  it('never lets an inner piece through an outer one', async () => {
     const problems: string[] = [];
     const check = (wearing: Wearing, size: (typeof SIZES)[number], plain = true) => {
       const body = bodyOf(size);
@@ -201,6 +207,7 @@ describe('wearing several pieces', () => {
     };
     for (const size of [SIZES[0], SIZES[1], SIZES[3], SIZES[5]]) {
       for (const outer of outers) {
+        await breathe();
         for (const top of cuts(of('top'))) {
           for (const bottom of of('bottom')) check({ top, bottom, outer }, size);
           // Collars only meet the jacket, so one pair of trousers is enough.
@@ -219,6 +226,98 @@ describe('wearing several pieces', () => {
       assemble(body, layersOf({ top, outer }, 'closed', false)).map((p) => !!p.sleeve);
     expect(sleeves(of('outer')[0])).toEqual([false, true]);
     expect(sleeves({ ...of('outer')[0], sleeve: 'short' })).toEqual([true, true]);
+  });
+});
+
+describe('catalogue', () => {
+  const all: Garment[] = STYLES.flatMap((style) =>
+    garmentsOf(style, { color: '#445566' }).map((garment, i) => ({ ...garment, id: `${style.id}-${i}` })),
+  );
+  const inSlot = (slot: string) => all.filter((garment) => slotOf(garment) === slot);
+
+  it('has its own id for every style, something in every group and only real colours', () => {
+    expect(new Set(STYLES.map(({ id }) => id)).size).toBe(STYLES.length);
+    for (const { id } of GROUPS) expect(STYLES.filter(({ group }) => group === id).length, id).toBeGreaterThan(3);
+    for (const { hex } of PALETTE) expect(hex).toMatch(/^#[0-9a-f]{6}$/);
+    expect(cutsFor('skirt').length).toBeGreaterThan(10);
+    // A garment that had long sleeves gets short ones with this style.
+    expect(cutsFor('shirt').filter(({ cut }) => cut.sleeve === 'short').length).toBeGreaterThan(0);
+    expect(cutsFor('shirt').every(({ cut }) => cut.sleeve && cut.fit && cut.length)).toBe(true);
+  });
+
+  it('draws every style on small, large and usual bodies', async () => {
+    for (const size of [SIZES[0], SIZES[2], SIZES[4]]) {
+      await breathe();
+      const body = bodyOf(size);
+      for (const garment of all) {
+        const name = `${garment.id} ${size}`;
+        const bottom = slotOf(garment) === 'bottom';
+        for (const button of garment.buttons ? (['closed', 'open'] as const) : (['closed'] as const)) {
+          const drawing = bottom ? drawBottom(body, garment) : drawTop(body, garment, button, false);
+          expect(JSON.stringify(drawing), name).not.toMatch(/NaN|null|Infinity/);
+          for (const piece of assemble(body, layersOf({ [slotOf(garment)]: garment }, button, false))) {
+            expect(clean(piece.trunk), name).toBe(true);
+            if (piece.sleeve) expect(clean(piece.sleeve), name).toBe(true);
+            for (const { mesh } of piece.trims?.cloth ?? [])
+              expect(mesh.positions.every(Number.isFinite), name).toBe(true);
+          }
+        }
+      }
+    }
+  }, 120_000);
+
+  it('keeps the legs inside every skirt and dress', () => {
+    for (const size of SIZES) {
+      const body = bodyOf(size);
+      const leg = legSolid(body);
+      for (const garment of all.filter(({ kind }) => kind === 'skirt' || kind === 'dress')) {
+        const [piece] = assemble(body, layersOf({ [slotOf(garment)]: garment }, 'closed', false), true).slice(-1);
+        const { trunk } = piece;
+        let worst = -Infinity;
+        for (let y = Math.max(trunk.from, -body.y.ankle) + 0.5; y < -body.y.crotch; y += 3) {
+          for (let step = 0; step < 24; step++) {
+            const { x, z } = pointAt(leg, y, (step / 24) * Math.PI * 2);
+            worst = Math.max(worst, distance(trunk, x, y, z));
+          }
+        }
+        expect(worst, `${garment.id} ${size}`).toBeLessThan(0);
+      }
+    }
+  });
+
+  it('layers every style without one piece coming through another', () => {
+    const problems: string[] = [];
+    const check = (wearing: Wearing, size: (typeof SIZES)[number]) => {
+      const body = bodyOf(size);
+      for (const button of ['closed', 'open'] as const) {
+        for (const tuck of wearing.bottom && wearing.top && button === 'closed' ? [true, false] : [false]) {
+          const overlap = worstOverlap(assemble(body, layersOf(wearing, button, tuck), true), -body.y.hip);
+          const names = Object.values(wearing).map((garment) => garment?.id);
+          if (overlap > 0.05)
+            problems.push(`${names.join(' + ')} ${button} tuck=${tuck} ${size}: ${overlap.toFixed(2)} cm`);
+        }
+      }
+    };
+    const [tee] = of('top');
+    const [jeans] = of('bottom');
+    const [jacket] = of('outer');
+    for (const size of [SIZES[0], SIZES[1]]) {
+      for (const top of inSlot('top')) {
+        check({ top, bottom: jeans }, size);
+        check({ top, bottom: jeans, outer: jacket }, size);
+      }
+      for (const bottom of inSlot('bottom')) check({ top: tee, bottom }, size);
+      for (const outer of inSlot('outer')) check({ top: tee, bottom: jeans, outer }, size);
+      for (const dress of inSlot('dress')) check({ dress, outer: jacket }, size);
+    }
+    expect(problems.slice(0, 40), `${problems.length} problems`).toEqual([]);
+  }, 300_000);
+
+  it('suggests sets quickly from a closet with everything in it', () => {
+    const start = performance.now();
+    const ctx = { profile: DEFAULT_PROFILE, scene: SCENES[0], light: LIGHTS[0] };
+    expect(matchSets(all, ctx)).toHaveLength(8);
+    expect(performance.now() - start).toBeLessThan(4000);
   });
 });
 

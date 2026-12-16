@@ -1,8 +1,10 @@
 import * as THREE from 'three';
 import type { Body } from '../body';
-import { necklineOf } from '../shapes';
+import { curve } from '../geometry';
+import { has, necklineOf, shapeOf, skirtHem, trouserLegs } from '../shapes';
 import type { ButtonState, Garment } from '../types';
 import type { Area } from './cloth';
+import { QUILT } from './solid';
 
 /*
  * Creases, seams and bands of a garment as a height map in cm over its flat pattern. Light falls on them as if they
@@ -20,6 +22,8 @@ export interface ReliefJob {
   tucked: boolean;
   upper: boolean;
   side: Side;
+  /** Heights read from the garment's photo, in cm. */
+  own?: (x: number, y: number) => number;
 }
 
 export interface Relief {
@@ -185,7 +189,7 @@ export function seamsOf({ garment, body, area, button, tucked, upper, side }: Re
     if (!tucked && kind !== 'knit') lines.push(across(hem + (kind === 'shirt' ? 0.8 : 1.8)));
     if (kind === 'shirt') {
       if (side === 'back') lines.push(across(shoulder - 6));
-      else if (button !== 'open') {
+      else if (button !== 'open' && garment.buttons) {
         for (const x of [-1.35, 1.35]) {
           lines.push([
             [x, neckLow - 1],
@@ -194,7 +198,7 @@ export function seamsOf({ garment, body, area, button, tucked, upper, side }: Re
         }
       }
     }
-    if (kind === 'outer') {
+    if (kind === 'outer' && !['high', 'hood', 'vee', 'round'].includes(garment.neck ?? '')) {
       if (side === 'back') {
         lines.push([
           [0, shoulder],
@@ -328,10 +332,10 @@ function creaseTop(map: Heights, { garment, body, area, button, tucked, side }: 
       }
     }
   }
-  if (garment.kind === 'shirt' && side === 'front' && button !== 'open')
+  if (garment.kind === 'shirt' && garment.buttons && side === 'front' && button !== 'open')
     map.raise(-1.75, hem - 2, 1.75, shoulder, 0.13);
-  if (garment.kind === 'outer' && side === 'front' && button !== 'open')
-    map.raise(-1.4, hem - 2, area.half, shoulder, 0.2);
+  if (garment.kind === 'outer' && garment.buttons && side === 'front' && button !== 'open' && !has(garment, 'zip'))
+    map.raise(has(garment, 'double') ? -6.5 : -1.4, hem - 2, area.half, shoulder, 0.2);
 }
 
 function creaseSleeve(map: Heights, { garment, body, area }: ReliefJob) {
@@ -413,15 +417,108 @@ function creaseBottom(map: Heights, { garment, body, area, side }: ReliefJob) {
   }
 }
 
+/** Pockets, ribbing, belts and quilting. */
+function raiseDetails(map: Heights, { garment, body, area, side, upper, button }: ReliefJob) {
+  const hem = area.bottom + 0.5;
+  const { half } = area;
+  const waist = -body.y.waist;
+  if (has(garment, 'rib')) {
+    for (const [low, high] of [[hem, hem + (side === 'sleeve' || !upper ? 4.5 : 5.5)]]) {
+      map.add(-half * 3, low, half * 3, high, (x) => 0.12 * Math.sin((x * Math.PI * 2) / 0.8) - 0.1);
+    }
+  }
+  if (has(garment, 'quilt')) {
+    map.add(-half * 3, area.bottom, half * 3, area.top, (x, y) => {
+      const seam = Math.abs(Math.sin((y * Math.PI) / QUILT));
+      // Small puckers run away from the stitched lines.
+      return 0.5 * Math.sqrt(seam) + 0.12 * (1 - seam) * Math.sin(x * 2.6 + y * 0.7);
+    });
+  }
+  if (side === 'sleeve') return;
+  if (has(garment, 'belt') && upper) map.raise(-half, waist - 2.1, half, waist + 2.1, 0.35);
+  if (has(garment, 'cuff') && !upper) map.raise(-half, hem, half, hem + 4, 0.3);
+  const { tiers = 0 } = shapeOf(garment);
+  if (tiers > 0) {
+    const top = upper ? waist : area.top;
+    map.add(-half, hem, half, upper ? area.top - body.height * 0.1 : top, (x, y) => {
+      const from = upper && !shapeOf(garment).raise ? -body.y.neck - body.height * 0.106 : top;
+      const down = (((from - y) / (from - hem)) * tiers) % 1;
+      return (0.22 + 0.25 * down) * Math.sin(x * 1.5 + Math.sin(x * 0.6) * 1.4 + y * 0.08);
+    });
+  }
+  if (side === 'back') return;
+  if (has(garment, 'patch') && upper) {
+    for (const s of [1, -1]) {
+      const x = body.half.bust * 0.5 * s;
+      const y = -body.y.bust + 3;
+      map.raise(x - 4.4, y - 10, x + 4.4, y, 0.16);
+      map.raise(x - 4.6, y - 3, x + 4.6, y + 0.6, 0.14);
+    }
+  }
+  if (has(garment, 'placket')) {
+    const low = -body.y.neck - body.height * 0.006 - necklineOf(body, garment, button).depth;
+    map.raise(-1.4, low - 11, 1.4, low + 12, 0.15);
+  }
+  if (has(garment, 'cargo') && !upper) {
+    const { legs } = trouserLegs(body, garment);
+    const outer = curve(legs.map((point): [number, number] => [point.y, point.x + point.w * 0.62]));
+    const y = -body.y.crotch - (garment.kind === 'shorts' ? 2 : 15);
+    for (const s of [1, -1]) {
+      const x = outer(-y + 8) * s;
+      map.raise(x - 6, y - 17, x + 6, y, 0.4);
+      map.raise(x - 6.4, y - 5, x + 6.4, y + 1, 0.35);
+    }
+  }
+}
+
+/** Lines where cloth is cut open or laid over itself: [line, how far it stands out]. */
+export function detailLines({ garment, body, area, side, upper, button }: ReliefJob): { wrap?: Line; slit?: Line } {
+  if (side !== 'front') return {};
+  const hem = area.bottom + 0.5;
+  const waist = -body.y.waist;
+  const neck = necklineOf(body, garment, button);
+  const top = upper ? -body.y.neck - body.height * 0.006 - neck.depth : area.top;
+  const wrap: Line | undefined = !has(garment, 'wrap')
+    ? undefined
+    : upper
+      ? [
+          [-0.5, top + 1],
+          [body.half.waist * 0.85, Math.max(waist, hem + 3)],
+          [area.half * 0.42, hem],
+        ]
+      : [
+          [body.half.waist * 0.45, top],
+          [area.half * 0.42, (top + hem) / 2],
+          [area.half * 0.3, hem],
+        ];
+  const open = upper ? -topOfSlit(body, garment, -hem) : -skirtTop(body, garment);
+  const slit: Line | undefined = has(garment, 'slit')
+    ? [
+        [area.half * 0.46, hem - 2],
+        [area.half * 0.4, open],
+        [area.half * 0.34, hem - 2],
+      ]
+    : undefined;
+  return { wrap, slit };
+}
+
+const topOfSlit = (body: Body, _garment: Garment, hemY: number) => body.y.crotch + (hemY - body.y.crotch) * 0.25;
+const skirtTop = (body: Body, garment: Garment) => topOfSlit(body, garment, skirtHem(body, garment));
+
 function paintRelief(job: ReliefJob, strength: number): Relief {
   const map = new Heights(job.area);
   const { garment, side, upper } = job;
   if (side === 'sleeve') creaseSleeve(map, job);
   else if (upper) creaseTop(map, job);
   else creaseBottom(map, job);
+  raiseDetails(map, job);
   const stiff = garment.kind === 'outer' || garment.pattern === 'denim' ? 0.6 : 1;
   map.crumple(0.13 * stiff, side.length);
   seamsOf(job).forEach((line) => map.stitch(line));
+
+  const { own } = job;
+  // The rest is scaled by the strength further down; what the photo shows counts in full.
+  if (own) map.add(-job.area.half, job.area.bottom, job.area.half, job.area.top, (x, y) => own(x, y) / strength);
 
   const { width, height, data, cell } = map;
   const canvasOf = (paint: (pixels: Uint8ClampedArray, to: number, i: number, j: number) => void) => {
@@ -468,11 +565,25 @@ const MOST = 24;
 /** Creases depend on the cut and the body, not on the colour, so trying another colour costs nothing. */
 export function reliefOf(job: ReliefJob, strength = 1): Relief {
   const { garment, area, button, tucked, side } = job;
-  const { kind, fit, length, sleeve, pattern, buttons } = garment;
+  const { kind, fit, length, sleeve, pattern, buttons, neck, shape } = garment;
   const size = [area.half, area.top, area.bottom, job.body.half.waist, job.body.half.bust].map((value) =>
     value.toFixed(1),
   );
-  const cut = [kind, fit, length, sleeve, pattern === 'denim', buttons, button, tucked, side, strength];
+  const cut = [
+    kind,
+    fit,
+    length,
+    sleeve,
+    neck,
+    JSON.stringify(shape),
+    pattern === 'denim',
+    buttons,
+    button,
+    tucked,
+    side,
+    strength,
+    job.own ? (garment.photo?.src ?? '') : '',
+  ];
   const key = [...cut, ...size].join();
   const found = known.get(key) ?? paintRelief(job, strength);
   known.delete(key);

@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react';
+import { useId, type ReactNode } from 'react';
 import { LIGHTS, SCENES } from '../data';
 import type { LightId, SceneId } from '../types';
 
@@ -16,13 +16,14 @@ interface ChoiceProps<T extends string> {
 
 /** One-of-many picker built on radio inputs, so the arrow keys work. */
 export function Choice<T extends string>({ label, options, value, onChange }: ChoiceProps<T>) {
+  const group = useId();
   return (
     <fieldset className="choice">
       <legend>{label}</legend>
       <div className="choice-row">
         {options.map((option) => (
           <label key={option.id} className="chip">
-            <input type="radio" name={label} checked={option.id === value} onChange={() => onChange(option.id)} />
+            <input type="radio" name={group} checked={option.id === value} onChange={() => onChange(option.id)} />
             <span>{option.name}</span>
           </label>
         ))}

@@ -8,6 +8,7 @@ import type {
   Length,
   Neck,
   LightId,
+  Pattern,
   Profile,
   SceneId,
   Sleeve,
@@ -172,8 +173,26 @@ export const FIT_NAMES: Record<Fit, string> = { slim: 'เข้ารูป', r
 export const LENGTH_NAMES: Record<Length, string> = { short: 'สั้น', regular: 'กลาง', long: 'ยาว' };
 export const NECK_NAMES: Record<Neck | 'usual', string> = {
   usual: 'ปกติ',
-  high: 'คอสูง รูดซิป ฮู้ด',
+  round: 'คอกลม',
+  vee: 'คอวี',
+  scoop: 'คอกว้าง',
+  square: 'คอเหลี่ยม',
+  boat: 'คอปาด',
+  halter: 'คล้องคอ',
+  straps: 'สายเดี่ยว',
   bare: 'เปิดไหล่ เกาะอก',
+  collar: 'ปกเชิ้ต',
+  lapel: 'ปกสูท',
+  high: 'คอตั้ง คอเต่า',
+  hood: 'มีฮู้ด',
+};
+export const PATTERN_NAMES: Record<Pattern, string> = {
+  plain: 'สีพื้น',
+  stripe: 'ลายทางตั้ง',
+  breton: 'ลายขวาง',
+  check: 'ลายสก็อต',
+  dot: 'ลายจุด',
+  denim: 'ผ้ายีนส์',
 };
 export const SLEEVE_NAMES: Record<Sleeve, string> = { none: 'ไม่มีแขน', short: 'แขนสั้น', long: 'แขนยาว' };
 

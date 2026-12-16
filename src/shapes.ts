@@ -1,6 +1,6 @@
-import type { Body } from './body';
-import { cutAt, limb, mirrored, p, smooth, type Point } from './geometry';
-import type { ButtonState, Fit, Garment, GarmentPhoto } from './types';
+import { clamp, type Body, type LimbPoint } from './body';
+import { curve, cutAt, lineAt, limb, mirrored, p, smooth, type Point } from './geometry';
+import type { ButtonState, Detail, Fit, Garment, GarmentPhoto, Length, Shape } from './types';
 
 export interface GarmentDrawing {
   trunk: string[];
@@ -19,7 +19,19 @@ export const EASE: Record<Fit, number> = { slim: 0.7, regular: 2, loose: 4.6 };
 const HANG: Record<Fit, number> = { slim: 0.12, regular: 0.5, loose: 0.95 };
 const FLARE: Record<Fit, number> = { slim: 0.94, regular: 1.22, loose: 1.5 };
 
-export const easeOf = (garment: Garment) => EASE[garment.fit] + (garment.kind === 'outer' ? 1.8 : 0);
+const PLAIN: Shape = {};
+export const shapeOf = ({ shape }: Garment): Shape => shape ?? PLAIN;
+export const has = (garment: Garment, detail: Detail) => Boolean(garment.shape?.details?.includes(detail));
+
+export const easeOf = (garment: Garment) =>
+  EASE[garment.fit] + (garment.kind === 'outer' ? 1.8 : 0) + (shapeOf(garment).ease ?? 0);
+
+/** Lower edge of a garment whose style has its own length; the user's choice moves it up or down. */
+const hemOf = (body: Body, hem: number, length: Length, [short, long]: [number, number], limits: [number, number]) =>
+  body.height * (clamp(hem + { short, regular: 0, long }[length], ...limits) - 1);
+
+/** No sleeves and no shoulders: the upper edge runs straight across the chest. */
+export const isBare = ({ neck }: Pick<Garment, 'neck'>) => neck === 'bare' || neck === 'straps';
 
 /**
  * The photo to show on the figure, if any. Long sleeves that hang against the body leave no gap to find the trunk by,
@@ -84,20 +96,43 @@ export function armOutline(body: Body): string {
 export function waistOf(body: Body, garment: Garment): number {
   const { bust, waist } = body.half;
   const outer = garment.kind === 'outer' ? 1.5 : 0;
-  return waist + Math.max(0, bust - waist) * HANG[garment.fit] + EASE[garment.fit] * 0.8 + outer;
+  const { waist: fitted, ease = 0 } = shapeOf(garment);
+  const hang = fitted === undefined ? HANG[garment.fit] : 1 - fitted;
+  return waist + Math.max(0, bust - waist) * hang + EASE[garment.fit] * 0.8 + outer + ease * (0.4 + hang * 0.6);
 }
 
 export function necklineOf(
   body: Body,
   garment: Garment,
   button: ButtonState,
-): { x: number; depth: number; vee: boolean } {
+): { x: number; depth: number; vee: boolean; square?: boolean } {
   const { half, height } = body;
   if (garment.neck === 'high') return { x: half.neck + 0.8, depth: height * 0.006, vee: false };
-  if (garment.neck === 'bare') {
+  if (isBare(garment)) {
     // Straight across, just above the bust.
     const depth = body.y.bust - height * 0.028 - (body.y.neck + height * 0.006);
     return { x: half.bust + easeOf(garment), depth, vee: false };
+  }
+  const around = (x: number, share: number) => ({ x: half.neck + x, depth: height * share, vee: false });
+  switch (garment.neck) {
+    case 'round':
+      return around(garment.kind === 'knit' ? 0.8 : 1.6, 0.018);
+    case 'vee':
+      return { ...around(2.2, garment.kind === 'outer' ? 0.13 : 0.085), vee: true };
+    case 'scoop':
+      return around(3.8, 0.066);
+    case 'square':
+      return { ...around(4.6, 0.066), square: true };
+    case 'boat':
+      return { x: half.shoulder * 0.66, depth: height * 0.02, vee: false };
+    case 'halter':
+      return around(0.6, 0.01);
+    case 'hood':
+      return around(1.6, 0.03);
+    case 'collar':
+      return { ...around(1.2, { closed: 0.012, relaxed: 0.07, open: 0.1 }[button]), vee: true };
+    case 'lapel':
+      return { ...around(1.2, garment.kind === 'outer' ? 0.165 : 0.1), vee: true };
   }
   switch (garment.kind) {
     case 'shirt':
@@ -121,7 +156,9 @@ function sideOf(body: Body, garment: Garment, hemY: number, neckX: number): Poin
   const { y, half, height } = body;
   const ease = easeOf(garment);
   const strap = garment.sleeve === 'none';
-  const shoulderX = strap ? Math.min(half.shoulder * 0.74, neckX + 5) : half.shoulder - 1.4;
+  const shoulderX = strap
+    ? Math.min(half.shoulder * 0.74, neckX + (garment.neck === 'halter' ? 1 : 5))
+    : half.shoulder - 1.4;
   return [
     p(neckX, y.neck + height * 0.006, true),
     p(shoulderX, y.shoulder + (strap ? -0.6 : 0.8), strap),
@@ -134,25 +171,47 @@ function sideOf(body: Body, garment: Garment, hemY: number, neckX: number): Poin
 export function hemHalfOf(body: Body, garment: Garment, hemY: number): number {
   const { y, half } = body;
   const waistX = waistOf(body, garment);
-  const share = Math.min(1, Math.max(0, (hemY - y.waist) / (y.hip - y.waist)));
-  return Math.max(waistX + (half.hip + easeOf(garment) * 0.7 - waistX) * share, waistX * 0.97);
+  const { flare = 0 } = shapeOf(garment);
+  if (hemY < y.waist) {
+    const above = clamp((y.waist - hemY) / (y.waist - y.bust), 0, 1);
+    return waistX + (half.bust + easeOf(garment) - waistX) * above + flare;
+  }
+  const share = Math.min(1, (hemY - y.waist) / (y.hip - y.waist));
+  if (has(garment, 'rib')) return Math.max(half.waist, half.waist + (half.hip - half.waist) * share) + 1.4;
+  return Math.max(waistX + (half.hip + easeOf(garment) * 0.7 - waistX) * share, waistX * 0.97) + flare;
+}
+
+/** Centre line of the right sleeve with the room its style adds on top of the fit. */
+export function sleeveLine(body: Body, garment: Garment): (LimbPoint & { room: number })[] {
+  const { arm } = body;
+  const { sleeve, arm: rooms } = shapeOf(garment);
+  const [shoulder, , elbow] = arm;
+  const wrist = arm[arm.length - 1];
+  const short = (elbow.y - shoulder.y) * (garment.fit === 'loose' ? 0.85 : 0.6);
+  const usual = garment.sleeve === 'long' ? wrist.y - shoulder.y : short;
+  const reach = sleeve === undefined ? usual : (wrist.y - shoulder.y) * sleeve;
+  const line = cutAt(arm, shoulder.y + reach);
+  if (!rooms) return line.map((point) => ({ ...point, room: 0 }));
+  const room = curve(rooms);
+  return [0, 0.15, 0.3, 0.45, 0.6, 0.75, 0.9, 1].map((share) => ({
+    ...lineAt(arm, shoulder.y + reach * share),
+    room: room(share),
+  }));
 }
 
 function sleeveOf(body: Body, garment: Garment): string | undefined {
   if (garment.sleeve === 'none') return undefined;
   const ease = EASE[garment.fit] * 0.55 + (garment.kind === 'outer' ? 1.3 : 0.5);
   const long = garment.sleeve === 'long';
-  const [shoulder, , elbow] = body.arm;
-  const reach = garment.fit === 'loose' ? 0.85 : 0.6;
-  const line = long ? [...body.arm] : cutAt(body.arm, shoulder.y + (elbow.y - shoulder.y) * reach);
+  const line = sleeveLine(body, garment).map((point) => ({ ...point, w: point.w + point.room }));
   if (garment.neck === 'bare') {
     // Off the shoulders, the sleeve starts level with the top of the bodice.
     const level = body.y.neck + body.height * 0.006 + necklineOf(body, garment, 'closed').depth;
     const above = cutAt(line, level);
-    line.splice(0, above.length - 1, above[above.length - 1]);
+    line.splice(0, above.length - 1, { ...above[above.length - 1], room: 0 });
   }
   const last = line.length - 1;
-  const flare = long ? 0.2 : 1;
+  const flare = long || shapeOf(garment).arm ? 0.2 : 1;
   return limb(
     // Less room at the shoulder, or the sleeve head puffs out.
     line.map((point, index) => ({
@@ -164,12 +223,38 @@ function sleeveOf(body: Body, garment: Garment): string | undefined {
 }
 
 export function topHem(body: Body, garment: Garment, tucked: boolean): number {
+  const { hem } = shapeOf(garment);
+  if (hem !== undefined && garment.kind === 'dress')
+    return hemOf(body, hem, garment.length, [-0.145, 0.125], [0.58, 0.965]);
+  if (hem !== undefined && !tucked) return hemOf(body, hem, garment.length, [-0.07, 0.08], [0.345, 0.95]);
   if (garment.kind === 'dress') return body.height * ({ short: 0.655, regular: 0.8, long: 0.925 }[garment.length] - 1);
   if (tucked) return body.y.waist + 4;
   return body.height * ({ short: 0.42, regular: 0.5, long: 0.58 }[garment.length] - 1);
 }
 
+/** Half width of a skirt at a height, for styles with an outline of their own. */
+function outlineAt(body: Body, garment: Garment, skirt: NonNullable<Shape['skirt']>, y: number, hemY: number): number {
+  const share = clamp((y - body.y.hip) / (hemY - body.y.hip), 0, 1);
+  const fit = { slim: -0.07, regular: 0, loose: 0.14 }[garment.fit];
+  // Even the tightest skirt goes around both legs.
+  const { x, w } = lineAt(body.leg, Math.max(y, body.leg[0].y));
+  return Math.max(body.half.hip * (curve(skirt)(share) + fit * share), x + w + 1.2);
+}
+
+/** Heights and half widths of a skirt on the way from the hips to the hem. */
+export function skirtSteps(body: Body, garment: Garment, hemY: number): [y: number, half: number][] {
+  const { skirt } = shapeOf(garment);
+  if (!skirt) return [[hemY, skirtHalf(body, garment, hemY)]];
+  const { hip } = body.y;
+  return [0.15, 0.3, 0.45, 0.6, 0.75, 0.88, 0.95, 1].map((share) => {
+    const y = hip + (hemY - hip) * share;
+    return [y, outlineAt(body, garment, skirt, y, hemY)];
+  });
+}
+
 export function skirtHalf(body: Body, garment: Garment, hemY: number): number {
+  const { skirt } = shapeOf(garment);
+  if (skirt) return outlineAt(body, garment, skirt, hemY, hemY);
   const share = (hemY - body.y.hip) / (body.y.ankle - body.y.hip);
   return body.half.hip * (1 + (FLARE[garment.fit] - 1) * (0.55 + share * 0.6));
 }
@@ -189,13 +274,22 @@ function collarOf(
   neck: { x: number; depth: number },
 ): string | undefined {
   const top = body.y.neck + body.height * 0.006;
-  if (garment.neck) return undefined;
+  const style = garment.neck ?? ({ shirt: 'collar', outer: 'lapel' } as Partial<Record<string, string>>)[garment.kind];
   const root = [p(neck.x - 1.4, top - 2.2, true), p(neck.x + 1.3, top + 0.2, true)];
-  if (garment.kind === 'outer') {
+  if (style === 'high' || style === 'hood') {
+    const rise = style === 'hood' ? 3 : (shapeOf(garment).stand ?? 5) * 0.8;
+    return smooth([
+      p(0, top + neck.depth, true),
+      p(0, top - rise, true),
+      p(neck.x - 0.6, top - rise, true),
+      p(neck.x + (style === 'hood' ? 4 : 0.6), top + 1, true),
+    ]);
+  }
+  if (style === 'lapel') {
     const meet = button === 'open' ? p(body.half.bust * 0.3, body.y.bust + 1, true) : p(0, top + neck.depth, true);
     return smooth([...root, p(neck.x + 3.6, top + neck.depth * 0.5, true), meet]);
   }
-  if (garment.kind !== 'shirt') return undefined;
+  if (style !== 'collar') return undefined;
   if (button === 'closed') {
     return smooth([...root, p(body.half.neck * 0.8, top + body.height * 0.034, true), p(0.3, top + neck.depth, true)]);
   }
@@ -227,15 +321,19 @@ function openPanels(
 export function drawTop(body: Body, garment: Garment, button: ButtonState, tucked: boolean): GarmentDrawing {
   const { y, half, height } = body;
   const dress = garment.kind === 'dress';
-  const bare = garment.neck === 'bare';
+  const bare = isBare(garment);
   const hemY = topHem(body, garment, tucked);
   const neck = necklineOf(body, garment, button);
   const top = y.neck + height * 0.006;
   const neckLow = top + neck.depth;
   const side = sideOf(body, garment, hemY, neck.x);
+  const steps = dress ? skirtSteps(body, garment, hemY) : [];
   const hemHalf = dress ? skirtHalf(body, garment, hemY) : hemHalfOf(body, garment, hemY);
   const waistX = waistOf(body, garment);
-  if (dress) side.push(p(half.hip + easeOf(garment), y.hip));
+  if (dress) {
+    side.splice(-1, 1, ...bodiceOf(body, garment, hemY).map(([at, width]) => p(width, at)));
+    side.push(...steps.slice(0, -1).map(([at, width]) => p(width, at)));
+  }
 
   const drawing: GarmentDrawing = {
     trunk: [],
@@ -246,28 +344,41 @@ export function drawTop(body: Body, garment: Garment, button: ButtonState, tucke
     // Full length even when tucked in, so a photo is hidden by the waistband instead of squashed.
     // A photo of a high collar or hood reaches further up than the neckline.
     box: {
-      top: { usual: top, high: top - height * 0.028, bare: neckLow }[garment.neck ?? 'usual'],
+      top: bare ? neckLow : top - (garment.neck === 'high' || garment.neck === 'hood' ? height * 0.028 : 0),
       bottom: topHem(body, garment, false) + 1,
-      half: dress ? hemHalf : half.bust + easeOf(garment),
+      half: dress ? Math.max(hemHalf, ...steps.map(([, width]) => width)) : half.bust + easeOf(garment),
     },
   };
 
   if (button === 'open' && garment.buttons && !dress) {
     Object.assign(drawing, openPanels(body, side, hemHalf, hemY));
   } else {
-    const start = neck.vee ? [p(0, neckLow, true)] : [p(0, neckLow), p(neck.x * 0.72, top + neck.depth * 0.62)];
+    const square = [p(0, neckLow, true), p(neck.x * 0.94, neckLow, true)];
+    const round = [p(0, neckLow), p(neck.x * 0.72, top + neck.depth * 0.62)];
+    const start = neck.square ? square : neck.vee ? [p(0, neckLow, true)] : round;
     const upper = bare
       ? [p(0, neckLow, true), p(neck.x, neckLow, true), ...side.filter((point) => point.y > neckLow + 1)]
       : [...start, ...side];
     const outline = [...upper, p(hemHalf, hemY, true), p(0, hemY + (dress ? 1.4 : 0.8))];
     drawing.trunk.push(smooth(mirrored(outline)));
     if (garment.buttons) {
-      drawing.lines.push(`M0 ${neckLow}L0 ${hemY}`);
-      for (let at = neckLow + 2; at < hemY - 2; at += height * 0.047) drawing.buttons.push(p(0, at));
+      const double = has(garment, 'double');
+      drawing.lines.push(`M${double ? 5 : 0} ${neckLow}L${double ? 5 : 0} ${hemY}`);
+      if (double) {
+        for (const x of [-4.6, 4.6]) for (const down of [1, 10, 19]) drawing.buttons.push(p(x, neckLow + down));
+      } else if (!has(garment, 'zip') && !has(garment, 'biker')) {
+        for (let at = neckLow + 2; at < hemY - 2; at += height * 0.047) drawing.buttons.push(p(0, at));
+      }
     }
   }
 
-  if (dress) {
+  if (dress && shapeOf(garment).tiers) {
+    const widthAt = curve([[y.waist, waistX], ...steps]);
+    for (const at of tiersOf(garment, shapeOf(garment).raise ? y.waist : top + height * 0.1, hemY)) {
+      const wide = at < y.waist ? waistX * 1.04 : widthAt(at);
+      drawing.lines.push(`M${-wide} ${at}Q0 ${at + 2} ${wide} ${at}`);
+    }
+  } else if (dress) {
     drawing.lines.push(...folds(waistX * 0.85, y.waist + 3, hemHalf * 0.9, hemY, garment.fit === 'slim' ? 2 : 4));
   } else {
     drawing.lines.push(
@@ -275,34 +386,117 @@ export function drawTop(body: Body, garment: Garment, button: ButtonState, tucke
       `M${-waistX * 0.95} ${y.waist - 7}Q${-waistX * 0.7} ${y.waist - 3} ${-waistX * 0.45} ${y.waist - 3}`,
     );
   }
+  if (garment.neck === 'straps') {
+    for (const s of [-1, 1])
+      drawing.lines.push(`M${s * half.bust * 0.5} ${neckLow}L${s * half.neck * 1.35} ${y.shoulder - 3}`);
+  }
+  drawing.lines.push(...detailLines(body, garment, { top: neckLow, hemY, hemHalf, waistX }));
   if (garment.kind === 'knit' && !tucked) {
     drawing.lines.push(`M${-hemHalf} ${hemY - 3}Q0 ${hemY - 2} ${hemHalf} ${hemY - 3}`);
   }
   return drawing;
 }
 
+/** Heights and half widths of a dress between the bust and the hips. */
+export function bodiceOf(body: Body, garment: Garment, hemY: number): [y: number, half: number][] {
+  const { y, half } = body;
+  const ease = easeOf(garment);
+  const { raise = 0 } = shapeOf(garment);
+  const hips = half.hip + ease;
+  if (raise === 0) {
+    const waist = waistOf(body, garment);
+    // A full skirt opens from the waist, not from the hips.
+    const full = waist + (skirtHalf(body, garment, hemY) - waist) * ((y.hip - y.waist) / (hemY - y.waist));
+    return [
+      [y.waist, waist],
+      [y.hip, shapeOf(garment).skirt ? Math.max(hips, full) : hips],
+    ];
+  }
+  // Gathered under the bust, or only at the hips.
+  const at = raise > 0 ? y.waist + (y.bust - y.waist) * raise : y.waist + (y.waist - y.hip) * raise;
+  const fitted = half.waist + (raise > 0 ? (half.bust - half.waist) * raise : (half.hip - half.waist) * -raise);
+  const seam = fitted + ease * 0.8;
+  if (raise < 0) return [[at, seam + 1]];
+  const hem = skirtHalf(body, garment, hemY);
+  const fall = seam + (hem - seam) * ((y.hip - at) / (hemY - at));
+  return [
+    [at, seam],
+    [y.hip, Math.max(hips, fall)],
+  ];
+}
+
+interface Frame {
+  top: number;
+  hemY: number;
+  hemHalf: number;
+  waistX: number;
+}
+
+/** Belts, zips, ruffles and the like, as plain lines. */
+function detailLines(body: Body, garment: Garment, { top, hemY, hemHalf, waistX }: Frame): string[] {
+  const lines: string[] = [];
+  const level = (at: number, half: number) => lines.push(`M${-half} ${at}Q0 ${at + 1.2} ${half} ${at}`);
+  const { waist } = body.y;
+  if (has(garment, 'belt')) [waist - 2, waist + 2].forEach((at) => level(at, waistX * 0.99));
+  if (has(garment, 'zip')) lines.push(`M-0.4 ${top}L-0.4 ${hemY}`, `M0.4 ${top}L0.4 ${hemY}`);
+  if (has(garment, 'biker')) lines.push(`M${waistX * 0.62} ${top + 4}L${waistX * 0.18} ${hemY}`);
+  if (has(garment, 'wrap')) lines.push(`M${-waistX * 0.15} ${top}L${waistX * 0.8} ${Math.min(waist, hemY - 4)}`);
+  if (has(garment, 'rib') && garment.kind !== 'knit') level(hemY - 4.5, hemHalf);
+  if (has(garment, 'placket')) lines.push(`M-1.4 ${top}L-1.4 ${top + 11}L1.4 ${top + 11}L1.4 ${top}`);
+  if (has(garment, 'quilt')) for (let at = top + 8; at < hemY - 3; at += 7) level(at, waistX * 1.02);
+  return lines;
+}
+
+/** Edges of the ruffles of a skirt or dress. */
+export function tiersOf(garment: Garment, from: number, to: number): number[] {
+  const { tiers = 0 } = shapeOf(garment);
+  return Array.from({ length: Math.max(0, tiers - 1) }, (_, i) => from + ((to - from) * (i + 1)) / tiers);
+}
+
 export function drawSkirt(body: Body, garment: Garment): GarmentDrawing {
-  const { y, half, height } = body;
+  const { y, half } = body;
   const top = y.waist + 0.6;
   const waistX = half.waist + 0.9;
   const ease = EASE[garment.fit] * 0.6 + 0.3;
-  const hemY = height * ({ short: 0.63, regular: 0.8, long: 0.925 }[garment.length] - 1);
-  const hem = skirtHalf(body, garment, hemY);
+  const hemY = skirtHem(body, garment);
+  const steps = skirtSteps(body, garment, hemY);
+  const hem = steps[steps.length - 1][1];
   const outline = mirrored([
     p(0, top),
     p(waistX, top, true),
     p((waistX + half.hip + ease) / 2 + 1, (top + y.hip) / 2 - 1),
     p(half.hip + ease, y.hip),
+    ...steps.slice(0, -1).map(([at, width]) => p(width, at)),
     p(hem, hemY, true),
     p(0, hemY + 1.6),
   ]);
-  const pleats = { slim: 0, regular: 3, loose: 9 }[garment.fit];
+  const { folds: own, tiers } = shapeOf(garment);
+  const usual = { slim: 0, regular: 3, loose: 9 }[garment.fit];
+  const pleats = own ? Math.min(11, Math.round(own[0] / 2.6)) : usual;
+  const level = (at: number, width: number) => `M${-width} ${at}Q0 ${at + 2} ${width} ${at}`;
+  const widthAt = curve([[y.hip, half.hip + ease], ...steps]);
   return {
     trunk: [smooth(outline)],
-    lines: [`M${-waistX} ${top + 3}L${waistX} ${top + 3}`, ...folds(waistX, top + 3, hem, hemY + 0.6, pleats)],
+    lines: [
+      `M${-waistX} ${top + 3}L${waistX} ${top + 3}`,
+      ...(tiers
+        ? tiersOf(garment, top, hemY).map((at) => level(at, widthAt(at)))
+        : folds(waistX, top + 3, hem, hemY + 0.6, pleats)),
+      ...(has(garment, 'wrap')
+        ? [`M${waistX * 0.5} ${top + 3}Q${hem * 0.5} ${(top + hemY) / 2} ${hem * 0.3} ${hemY}`]
+        : []),
+      ...(has(garment, 'slit') ? [`M${hem * 0.45} ${hemY}L${hem * 0.5} ${hemY - (hemY - y.hip) * 0.6}`] : []),
+      ...(has(garment, 'zip') ? [`M0 ${top}L0 ${hemY}`] : []),
+    ],
     buttons: [],
-    box: { top, bottom: hemY + 1.6, half: hem },
+    box: { top, bottom: hemY + 1.6, half: Math.max(half.hip + ease, ...steps.map(([, width]) => width)) },
   };
+}
+
+export function skirtHem(body: Body, garment: Garment): number {
+  const { hem } = shapeOf(garment);
+  if (hem !== undefined) return hemOf(body, hem, garment.length, [-0.13, 0.12], [0.57, 0.965]);
+  return body.height * ({ short: 0.63, regular: 0.8, long: 0.925 }[garment.length] - 1);
 }
 
 /** Centre line and half widths of one trouser leg, from mid-thigh to the hem. */
@@ -312,7 +506,26 @@ export function trouserLegs(body: Body, garment: Garment) {
     garment.kind === 'shorts'
       ? { short: 0.6, regular: 0.66, long: 0.71 }
       : { short: 0.88, regular: 0.955, long: 0.975 };
-  const hemY = height * (reach[garment.length] - 1);
+  const { hem, leg: room } = shapeOf(garment);
+  const shorts = garment.kind === 'shorts';
+  const hemY =
+    hem === undefined
+      ? height * (reach[garment.length] - 1)
+      : hemOf(body, hem, garment.length, shorts ? [-0.05, 0.05] : [-0.07, 0.02], shorts ? [0.555, 0.78] : [0.7, 0.978]);
+  if (room) {
+    const { crotch } = body.y;
+    const rooms = curve(room);
+    const fit = { slim: -0.7, regular: 0, loose: 1.8 }[garment.fit];
+    const heights = [0.12, 0.3, 0.45, 0.6, 0.75, 0.9, 1].map((share) => crotch + (hemY - crotch) * share);
+    const legs = heights.map((y, index) => {
+      const point = lineAt(leg, y);
+      const share = (y - crotch) / (hemY - crotch);
+      const extra = Math.max(0.5, rooms(share) + fit * (0.4 + share * 0.6));
+      // Wide legs stand away from each other, so each keeps its own outline.
+      return { x: point.x + extra * 0.32, y, w: point.w + extra, corner: index === heights.length - 1 };
+    });
+    return { hemY, legs };
+  }
   const add = { slim: 0.6, regular: 1.5, loose: 4 }[garment.fit];
   const shift = garment.fit === 'loose' ? 1.8 : 0.3;
   const line = cutAt(leg, hemY);

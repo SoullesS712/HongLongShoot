@@ -2,11 +2,16 @@ import * as THREE from 'three';
 import { buildBody } from '../body';
 import { hexToLab, shade } from '../color';
 import { layersOf, withBasics } from '../outfit';
-import type { ButtonState, Profile, Wearing } from '../types';
+import { has } from '../shapes';
+import type { ButtonState, Garment, Profile, Wearing } from '../types';
 import { fabricOf, sleeveCloth, trimTexture, trunkCloth, type Area, type Cloth, type ClothJob } from './cloth';
 import { assemble, cutOf, pose, type Piece } from './assemble';
 import { mannequin } from './mannequin';
 import { build, type Mesh } from './solid';
+
+/** How matt a cloth is. */
+const ROUGH = { leather: 0.45, satin: 0.52 };
+const roughOf = ({ shape }: Garment, usual: number) => (shape?.shine ? ROUGH[shape.shine] : usual);
 
 export interface Outfit {
   profile: Profile;
@@ -93,12 +98,12 @@ export async function buildFigure({ profile, wearing, button, tuck }: Outfit): P
     add(geometryOf(mesh, area), [material, material]);
     if (both) add(geometryOf(mirror(mesh), area), [material, material]);
   };
-  const clothOf = ({ map, normal }: Cloth) =>
+  const clothOf = ({ map, normal }: Cloth, garment: Garment) =>
     keep(
       new THREE.MeshStandardMaterial({
         map: keep(map),
         normalMap: normal,
-        roughness: 0.92,
+        roughness: roughOf(garment, 0.92),
         side: THREE.DoubleSide,
         alphaTest: 0.5,
         // Smooth edges where the neck and front are cut out.
@@ -111,20 +116,24 @@ export async function buildFigure({ profile, wearing, button, tuck }: Outfit): P
     const meshes = paired ? [mesh, mirror(mesh)] : [mesh];
     const job: ClothJob = { garment, body, area: areaOf(meshes), button: state, tucked, upper };
     const cut = upper ? cutOf(body, garment, state, trunk) : undefined;
-    const fabric = await fabricOf(job);
+    const fabric = await fabricOf(job, trunk, paired);
     const sides = trunkCloth(job, fabric, cut, trims?.edges);
-    const materials = sides.map(clothOf);
+    const materials = sides.map((side) => clothOf(side, garment));
     for (const part of meshes) add(geometryOf(part, job.area), materials);
 
     if (sleeve) {
       const right = build(sleeve);
       const area = areaOf([right]);
-      addMesh(right, clothOf(sleeveCloth({ ...job, area }, fabric)), true, area);
+      addMesh(right, clothOf(sleeveCloth({ ...job, area }, fabric), garment), true, area);
     }
-    for (const { mesh: trim, paired: both } of trims?.cloth ?? []) {
+    for (const { mesh: trim, paired: both, facing } of trims?.cloth ?? []) {
       const area = areaOf([trim]);
-      const map = keep(trimTexture(garment, area, fabric));
-      addMesh(trim, keep(new THREE.MeshStandardMaterial({ map, roughness: 0.9, side: THREE.DoubleSide })), both, area);
+      // The lapels of a dinner jacket are faced with satin.
+      const satin = facing && has(garment, 'satin');
+      const lined = satin ? { ...garment, color: garment.accent, pattern: 'plain' as const } : garment;
+      const map = keep(trimTexture(lined, area, satin ? undefined : fabric));
+      const roughness = satin ? ROUGH.satin : roughOf(garment, 0.9);
+      addMesh(trim, keep(new THREE.MeshStandardMaterial({ map, roughness, side: THREE.DoubleSide })), both, area);
     }
     // A photo shows its own buttons.
     if (trims?.buttons.length && (garment.flat || !garment.photo)) {

@@ -1,9 +1,11 @@
 import * as THREE from 'three';
 import { shade } from '../color';
-import { drawBottom, drawTop, shownPhoto } from '../shapes';
+import { drawBottom, drawTop, has, isBare, necklineOf, shownPhoto } from '../shapes';
 import type { Garment } from '../types';
+import { smoothOutline, trunkWidth } from '../outline';
 import { photoCloth, type PhotoCloth } from './photoCloth';
-import { reliefOf, seamsOf, type ReliefJob, type Side } from './relief';
+import { detailLines, reliefOf, seamsOf, type ReliefJob, type Side } from './relief';
+import { pointAt, type Solid } from './solid';
 import { armhole, backEdge, frontEdge, type Cut, type Trims } from './trims';
 
 /** Area of the flat garment that a texture covers, in cm with y up. */
@@ -38,11 +40,13 @@ function canvasFor(area: Area, most = MOST_PIXELS): { canvas: HTMLCanvasElement;
 /** The photo's own cloth, at the size it has on the figure. */
 export interface Fabric {
   photo: PhotoCloth;
-  /** Where the whole photo lies on the flat garment, in the 2D drawing's centimetres. */
-  x: number;
-  y: number;
+  /** Size of the whole photo on the garment, in cm. */
   width: number;
   height: number;
+  /** The place in the photo that belongs to a place on the flat garment, both with y down, in cm and pixels. */
+  at: (x: number, y: number) => [number, number];
+  /** How much of the photo is seen at a height, from 0 to 1. Plain cloth takes the place of its flat collar. */
+  from: (y: number) => number;
 }
 
 function paintCloth(pen: CanvasRenderingContext2D, garment: Garment, area: Area, fabric?: Fabric) {
@@ -69,6 +73,18 @@ function paintCloth(pen: CanvasRenderingContext2D, garment: Garment, area: Area,
       if (x > 0) pen.fillRect(-x, -top, 1, top - bottom);
     }
   }
+  if (pattern === 'breton') {
+    for (let y = -top + 2; y < -bottom; y += 4.2) pen.fillRect(-half, y, half * 2, 1.5);
+  }
+  if (pattern === 'dot') {
+    for (let row = 0, y = -top; y < -bottom; row++, y += 2.8) {
+      for (let x = -Math.ceil(half / 5.6) * 5.6 + (row % 2 ? 2.8 : 0); x < half; x += 5.6) {
+        pen.beginPath();
+        pen.arc(x, y, 0.75, 0, Math.PI * 2);
+        pen.fill();
+      }
+    }
+  }
   if (pattern === 'check') {
     pen.globalAlpha = 0.6;
     for (let x = -half; x < half; x += 8) pen.fillRect(x, -top, 2.4, top - bottom);
@@ -92,6 +108,78 @@ function paintCloth(pen: CanvasRenderingContext2D, garment: Garment, area: Area,
     for (let x = -half; x < half; x += 0.9) pen.fillRect(x, -top, 0.3, top - bottom);
   }
   pen.globalAlpha = 1;
+}
+
+/** Belts, zips and the edge of a wrapped front. */
+function paintDetails(pen: CanvasRenderingContext2D, job: ReliefJob) {
+  const { garment, body, area, side, upper, button } = job;
+  const { half, bottom, top } = area;
+  const dark = shade(garment.color, -0.42);
+  if (side === 'sleeve') return;
+  pen.save();
+  if (has(garment, 'belt') && upper) {
+    const y = body.y.waist;
+    pen.fillStyle = shade(garment.color, -0.22);
+    pen.fillRect(-half, y - 2.1, half * 2, 4.2);
+    if (side === 'front') {
+      pen.strokeStyle = '#8a7a5c';
+      pen.lineWidth = 0.6;
+      pen.strokeRect(-2.6, y - 2.5, 5.2, 5);
+    }
+  }
+  if (side === 'front') {
+    const low = body.y.neck + body.height * 0.006 + necklineOf(body, garment, button).depth;
+    const zip = (line: [number, number][]) => {
+      for (const [color, width] of [
+        [dark, 1.7],
+        ['#9a9da1', 0.55],
+      ] as const) {
+        pen.strokeStyle = color;
+        pen.lineWidth = width;
+        pen.beginPath();
+        line.forEach(([x, y]) => pen.lineTo(x, y));
+        pen.stroke();
+      }
+    };
+    if (has(garment, 'zip') && button !== 'open')
+      zip([
+        [0, upper ? low - 2 : -top],
+        [0, -bottom],
+      ]);
+    if (has(garment, 'biker') && button !== 'open')
+      zip([
+        [body.half.bust * 0.52, low - 6],
+        [body.half.waist * 0.16, -bottom],
+      ]);
+    const { wrap } = detailLines(job);
+    if (wrap) {
+      for (const [width, alpha] of [
+        [2.6, 0.1],
+        [1.2, 0.16],
+        [0.3, 0.5],
+      ]) {
+        pen.globalAlpha = alpha;
+        pen.strokeStyle = dark;
+        pen.lineWidth = width;
+        pen.beginPath();
+        wrap.forEach(([x, y]) => pen.lineTo(x, -y));
+        pen.stroke();
+      }
+    }
+  }
+  pen.restore();
+}
+
+/** Opens a slit in the front of a skirt. */
+function cutSlit(pen: CanvasRenderingContext2D, job: ReliefJob) {
+  const { slit } = detailLines(job);
+  if (!slit) return;
+  pen.save();
+  pen.globalCompositeOperation = 'destination-out';
+  pen.beginPath();
+  slit.forEach(([x, y]) => pen.lineTo(x, -y));
+  pen.fill();
+  pen.restore();
 }
 
 /** Lines of small stitches along the seams. */
@@ -150,7 +238,7 @@ function cutOpenings(pen: CanvasRenderingContext2D, cut: Cut, area: Area, front:
   pen.lineTo(-path[0][0], -above);
   pen.fill();
 
-  if (cut.garment.sleeve === 'none' && cut.garment.neck !== 'bare') {
+  if (cut.garment.sleeve === 'none' && !isBare(cut.garment)) {
     const edge = armhole(cut);
     const pit = -edge[edge.length - 1][1];
     for (const side of [1, -1]) {
@@ -177,8 +265,10 @@ export interface Cloth {
   normal: THREE.CanvasTexture;
 }
 
-/** A photo already shows its own creases, so only a little is added. */
-const PHOTO_SHARE = 0.35;
+/** A photo brings its own creases, so only part of the usual ones is added. */
+const PHOTO_SHARE = 0.5;
+/** Depth in cm of a crease that is twice as dark as the cloth around it. */
+const PHOTO_DEPTH = 1.1;
 
 function lay(pen: CanvasRenderingContext2D, job: ReliefJob, strength = 1): THREE.CanvasTexture {
   const { half, top, bottom } = job.area;
@@ -192,19 +282,161 @@ function lay(pen: CanvasRenderingContext2D, job: ReliefJob, strength = 1): THREE
 export type ClothJob = Omit<ReliefJob, 'side'>;
 
 /** A print may be stretched sideways by this much before it looks wrong. */
-const MOST_STRETCH = 1.12;
+const MOST_STRETCH = 1.25;
+
+/** Beyond the edge of the cloth it goes on as in a mirror. */
+function fold(value: number, from: number, to: number): number {
+  const span = Math.max(1e-3, to - from);
+  const turn = (((value - from) % (span * 2)) + span * 2) % (span * 2);
+  return from + (turn > span ? span * 2 - turn : turn);
+}
+
+/** The photo's own collar or neckline, which the figure has in three dimensions. */
+function neckRows({ garment, body, button, upper }: ClothJob): number {
+  if (!upper || isBare(garment)) return 0;
+  if (garment.kind === 'dress' && garment.neck === undefined) return 4;
+  const { depth } = necklineOf(body, garment, 'closed');
+  const style = garment.neck ?? { shirt: 'collar', outer: 'lapel' }[garment.kind as 'shirt' | 'outer'];
+  if (style === 'collar') return 11;
+  if (style === 'lapel') return necklineOf(body, garment, button).depth + 2;
+  return style === 'high' || style === 'hood' ? 3 : depth + 2.5;
+}
+
+/** Lays the photo on the garment row by row, so its edges meet the side seams whatever the cut is. */
+function register(
+  job: ClothJob,
+  photo: PhotoCloth,
+  trunk: Solid,
+  paired: boolean,
+  box: { top: number; bottom: number },
+) {
+  const { body, upper, garment } = job;
+  const { width, height } = photo.front;
+  const edges = smoothOutline(photo.outline, upper && garment.kind !== 'dress');
+  // Arms that hang in front of a jacket hide its sides, and are not part of its front.
+  const aside = upper && garment.sleeve === 'long' && trunkWidth(photo.outline).arms ? 0.17 : 0;
+  const outline = (share: number) => {
+    const [left, gapFrom, gapTo, right] = edges(share);
+    return [left + (right - left) * aside, gapFrom, gapTo, right - (right - left) * aside];
+  };
+  const tall = box.bottom - box.top;
+  const down = tall / height;
+  const level = (y: number) => -Math.min(trunk.to, Math.max(trunk.from, -y));
+  const outer = (y: number) => pointAt(trunk, -level(y), 0).flat;
+  const inner = (y: number) => Math.max(0, pointAt(trunk, -level(y), Math.PI).flat);
+  /** Half width of the cloth in the photo, in pixels. */
+  const halfAt = (share: number) => {
+    const [left, , , right] = outline(share);
+    return Math.max(4, ((right - left) / 2) * width);
+  };
+  const from = upper ? body.y.bust : body.y.hip;
+  const spots = Array.from({ length: 9 }, (_, i) => from + ((box.bottom - 2 - from) * i) / 8);
+  const ratios = spots.map((y) => outer(y) / halfAt((y - box.top) / tall)).sort((a, b) => a - b);
+  const usual = Math.min(down * MOST_STRETCH, Math.max(down / MOST_STRETCH, ratios[4]));
+  // Plain cloth simply covers the photo's own collar; a print goes on as in a mirror.
+  const neck = photo.relief ? 0 : neckRows(job);
+  const rows = new Map<
+    number,
+    { share: number; left: number; right: number; middle: number; scale: number; legs: number[] }
+  >();
+  const rowAt = (y: number) => {
+    const slot = Math.round(y * 4);
+    const known = rows.get(slot);
+    if (known) return known;
+    const below = y - box.top < neck ? box.top + neck * 2 - (y - box.top) : y;
+    const share = Math.min(0.995, Math.max(0.005, (below - box.top) / tall));
+    const [left, gapFrom, gapTo, right] = outline(share).map((value) => value * width);
+    const ratio = outer(Math.max(y, from)) / halfAt((Math.max(below, from) - box.top) / tall);
+    const scale = Math.min(usual * 1.2, Math.max(usual * 0.84, ratio));
+    const row = {
+      share,
+      left,
+      right,
+      middle: (left + right) / 2,
+      scale,
+      legs: [left, gapFrom, gapTo, right, inner(y), outer(y)],
+    };
+    rows.set(slot, row);
+    return row;
+  };
+  const EDGE = width * 0.012;
+  return (x: number, y: number): [number, number] => {
+    const row = rowAt(y);
+    const v = row.share * (height - 1);
+    if (paired) {
+      const [left, gapFrom, gapTo, right, inside, outside] = row.legs;
+      const t = Math.min(1, Math.max(0, (Math.abs(x) - inside) / Math.max(1, outside - inside)));
+      return [
+        x > 0 ? gapTo + EDGE + t * (right - gapTo - EDGE * 2) : gapFrom - EDGE - t * (gapFrom - left - EDGE * 2),
+        v,
+      ];
+    }
+    return [fold(row.middle + x / row.scale, row.left + EDGE, row.right - EDGE), v];
+  };
+}
+
+/** Copies the photo onto the texture through its register. */
+function paintPhoto(canvas: HTMLCanvasElement, pen: CanvasRenderingContext2D, area: Area, { photo, at, from }: Fabric) {
+  const { data, width, height } = photo.front;
+  const layer = document.createElement('canvas');
+  layer.width = canvas.width;
+  layer.height = canvas.height;
+  const image = pen.createImageData(canvas.width, canvas.height);
+  const [across, down] = [(area.half * 2) / canvas.width, (area.top - area.bottom) / canvas.height];
+  for (let j = 0; j < canvas.height; j++) {
+    const y = (j + 0.5) * down - area.top;
+    const seen = 255 * from(y);
+    for (let i = 0; i < canvas.width; i++) {
+      const [u, v] = at((i + 0.5) * across - area.half, y);
+      const [x, row] = [
+        Math.min(width - 2, Math.max(0, Math.floor(u))),
+        Math.min(height - 2, Math.max(0, Math.floor(v))),
+      ];
+      const [over, under] = [Math.min(1, Math.max(0, u - x)), Math.min(1, Math.max(0, v - row))];
+      const a = (row * width + x) * 4;
+      const b = a + width * 4;
+      const to = (j * canvas.width + i) * 4;
+      for (let c = 0; c < 3; c++) {
+        image.data[to + c] =
+          (data[a + c] * (1 - over) + data[a + 4 + c] * over) * (1 - under) +
+          (data[b + c] * (1 - over) + data[b + 4 + c] * over) * under;
+      }
+      image.data[to + 3] = seen;
+    }
+  }
+  (layer.getContext('2d') as CanvasRenderingContext2D).putImageData(image, 0, 0);
+  pen.save();
+  pen.resetTransform();
+  pen.drawImage(layer, 0, 0);
+  pen.restore();
+}
+
+/** Creases of the photo as heights on the garment. */
+function creasesOf({ photo, at, from }: Fabric): ((x: number, y: number) => number) | undefined {
+  const { relief, front } = photo;
+  if (!relief) return undefined;
+  return (x, y) => {
+    const [u, v] = at(x, -y);
+    return relief[Math.floor(v) * front.width + Math.floor(u)] * PHOTO_DEPTH * from(-y);
+  };
+}
 
 /** The photo's cloth and its place, or nothing when the garment is shown in its plain colour. */
-export async function fabricOf({ garment, body, button, tucked, upper }: ClothJob): Promise<Fabric | undefined> {
+export async function fabricOf(job: ClothJob, trunk: Solid, paired: boolean): Promise<Fabric | undefined> {
+  const { garment, body, button, tucked, upper } = job;
   const shown = shownPhoto(garment);
   if (!shown) return undefined;
   const photo = await photoCloth(shown);
   const { box } = upper ? drawTop(body, garment, button, tucked) : drawBottom(body, garment);
-  const height = box.bottom - box.top + 3;
-  const full = (box.half * 2) / Math.max(0.2, shown.right - shown.left);
-  // Cloth that was drawn in at the waist would be pulled wide across the chest.
-  const width = Math.min(full, (height * MOST_STRETCH * photo.front.width) / photo.front.height);
-  return { photo, x: (-(shown.left + shown.right) / 2) * width, y: box.top - 1.5, width, height };
+  const height = box.bottom - box.top;
+  const rows = photo.relief ? neckRows(job) : 0;
+  return {
+    photo,
+    width: (height * photo.front.width) / photo.front.height,
+    height,
+    at: register(job, photo, trunk, paired, box),
+    from: (y) => (rows > 0 ? Math.min(1, Math.max(0, (y - box.top - rows + 2) / 3)) : 1),
+  };
 }
 
 /** Front and back of a garment's trunk. */
@@ -215,13 +447,16 @@ export function trunkCloth(job: ClothJob, fabric?: Fabric, cut?: Cut, edges: Tri
     const front = side === 'front';
     paintCloth(pen, garment, area, fabric);
     if (front && fabric) {
-      pen.drawImage(fabric.photo.front, fabric.x, fabric.y, fabric.width, fabric.height);
+      paintPhoto(canvas, pen, area, fabric);
     } else {
+      paintDetails(pen, { ...job, side });
       paintStitches(pen, { ...job, side });
     }
-    const normal = lay(pen, { ...job, side }, front && fabric ? PHOTO_SHARE : 1);
+    const own = front && fabric && creasesOf(fabric);
+    const normal = lay(pen, { ...job, side, own: own || undefined }, front && fabric ? PHOTO_SHARE : 1);
     if (front) paintEdges(pen, edges);
     if (cut) cutOpenings(pen, cut, area, front);
+    if (front) cutSlit(pen, { ...job, side });
     return { map: textureOf(canvas), normal };
   };
   return [paint('front'), paint('back')];

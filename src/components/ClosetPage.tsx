@@ -1,13 +1,18 @@
 import { useRef, useState } from 'react';
+import { cutsFor } from '../catalog';
 import { colorName } from '../color';
 import { FIT_NAMES, KINDS, LENGTH_NAMES, NECK_NAMES, SLEEVE_NAMES, SLOT_NAMES, slotOf } from '../data';
+import { cutFromPhoto } from '../outline';
 import { openFile, type ReadPhoto } from '../photo';
+import { isBare } from '../shapes';
 import { newId } from '../store';
 import type { Fit, Garment, Kind, Length, Neck, Profile, Sleeve, Slot, Wearing } from '../types';
+import { ColorFields } from './ColorFields';
 import { Choice } from './Controls';
 import { GarmentThumb } from './GarmentThumb';
 import { PhotoPicker } from './PhotoPicker';
 import { Mini } from './Stage';
+import { StylePicker } from './StylePicker';
 
 interface ClosetPageProps {
   profile: Profile;
@@ -18,7 +23,7 @@ interface ClosetPageProps {
   onShowSamples: (show: boolean) => void;
   onSave: (garment: Garment) => void;
   onRemove: (id: string) => void;
-  onTry: (garment: Garment) => void;
+  onTry: (garments: Garment[]) => void;
 }
 
 const options = <T extends string>(names: Record<T, string>) =>
@@ -38,6 +43,8 @@ const CAN_BUTTON: Kind[] = ['shirt', 'outer', 'knit'];
 const usualFor = (kind: Kind) => ({
   kind,
   neck: undefined,
+  shape: undefined,
+  style: undefined,
   sleeve: SLEEVE_DEFAULT[kind] ?? ('short' as const),
   buttons: kind === 'shirt' || kind === 'outer',
 });
@@ -56,15 +63,36 @@ function Editor({
   profile: Profile;
   onSave: (garment: Garment) => void;
   onRemove: (id: string) => void;
-  onTry: (garment: Garment) => void;
+  onTry: (garments: Garment[]) => void;
   onClose: () => void;
 }) {
   const change = (part: Partial<Garment>) => onSave({ ...garment, ...part });
   const setKind = (kind: Kind) => {
     const renamed = garment.name === autoName(garment) ? { name: autoName({ ...garment, kind }) } : {};
-    change({ ...usualFor(kind), ...renamed });
+    change({ ...usualFor(kind), ...cutFromPhoto(garment.photo?.outline, kind), ...renamed });
   };
   const upper = UPPER.includes(slotOf(garment));
+  const styles = cutsFor(garment.kind);
+  const setStyle = (id: string) => {
+    const style = styles.find((item) => item.id === id);
+    const plain = { ...usualFor(garment.kind), fit: 'regular' as const, length: 'regular' as const };
+    const renamed = garment.name === autoName(garment) ? { name: autoName({ ...garment, style: style?.id }) } : {};
+    change({
+      ...plain,
+      ...(style?.cut ?? cutFromPhoto(garment.photo?.outline, garment.kind)),
+      style: style?.id,
+      ...renamed,
+    });
+  };
+  /** A sleeve the user picks replaces the one that belongs to the style. */
+  const setSleeve = (sleeve: Sleeve) => {
+    const { sleeve: _reach, arm: _room, ...shape } = garment.shape ?? {};
+    change({ sleeve, shape });
+  };
+  const setLength = (length: Length) => {
+    const { hem: _hem, ...shape } = garment.shape ?? {};
+    change({ length, shape });
+  };
   return (
     <section className="editor" aria-label={`แก้ไข ${garment.name}`}>
       <div className="editor-view">
@@ -81,25 +109,27 @@ function Editor({
           />
         </label>
         <Choice label="ประเภท" options={KINDS} value={garment.kind} onChange={setKind} />
-        <label className="field field-color">
-          <span>สีหลัก</span>
-          <input type="color" value={garment.color} onChange={(event) => change({ color: event.target.value })} />
-          <output>{colorName(garment.color)}</output>
+        <label className="field">
+          <span>แบบ</span>
+          <select
+            value={styles.some(({ id }) => id === garment.style) ? garment.style : ''}
+            onChange={(event) => setStyle(event.target.value)}
+          >
+            <option value="">{garment.photo?.outline ? 'ตามทรงในรูป' : 'แบบพื้นฐาน'}</option>
+            {styles.map(({ id, name }) => (
+              <option key={id} value={id}>
+                {name}
+              </option>
+            ))}
+          </select>
         </label>
+        {(!garment.photo || garment.flat) && (
+          <ColorFields color={garment.color} accent={garment.accent} pattern={garment.pattern} onChange={change} />
+        )}
         <Choice label="ทรง" options={options<Fit>(FIT_NAMES)} value={garment.fit} onChange={(fit) => change({ fit })} />
-        <Choice
-          label="ความยาว"
-          options={options<Length>(LENGTH_NAMES)}
-          value={garment.length}
-          onChange={(length) => change({ length })}
-        />
+        <Choice label="ความยาว" options={options<Length>(LENGTH_NAMES)} value={garment.length} onChange={setLength} />
         {upper && (
-          <Choice
-            label="แขน"
-            options={options<Sleeve>(SLEEVE_NAMES)}
-            value={garment.sleeve}
-            onChange={(sleeve) => change({ sleeve })}
-          />
+          <Choice label="แขน" options={options<Sleeve>(SLEEVE_NAMES)} value={garment.sleeve} onChange={setSleeve} />
         )}
         {upper && (
           <Choice
@@ -110,12 +140,12 @@ function Editor({
               change(
                 neck === 'usual'
                   ? { neck: undefined, buttons: usualFor(garment.kind).buttons }
-                  : { neck, buttons: false },
+                  : { neck, buttons: garment.buttons && !isBare({ neck }) },
               )
             }
           />
         )}
-        {CAN_BUTTON.includes(garment.kind) && !garment.neck && (
+        {CAN_BUTTON.includes(garment.kind) && !isBare(garment) && (
           <Choice
             label="กระดุมหน้า"
             options={[
@@ -138,7 +168,7 @@ function Editor({
           />
         )}
         <div className="actions">
-          <button type="button" className="button" onClick={() => onTry(garment)}>
+          <button type="button" className="button" onClick={() => onTry([garment])}>
             ลองบนหุ่น
           </button>
           <button type="button" className="button quiet" onClick={onClose}>
@@ -160,8 +190,10 @@ function Editor({
   );
 }
 
-const autoName = (garment: Pick<Garment, 'kind' | 'color'>) =>
-  `${KINDS.find((kind) => kind.id === garment.kind)?.name ?? 'เสื้อ'}สี${colorName(garment.color)}`;
+const autoName = ({ kind, color, style }: Pick<Garment, 'kind' | 'color' | 'style'>) => {
+  const named = cutsFor(kind).find(({ id }) => id === style) ?? KINDS.find(({ id }) => id === kind);
+  return `${named?.name ?? 'เสื้อ'}สี${colorName(color)}`;
+};
 
 export function ClosetPage(props: ClosetPageProps) {
   const { profile, mine, samples, showSamples, problem, onShowSamples, onSave, onRemove, onTry } = props;
@@ -202,6 +234,7 @@ export function ClosetPage(props: ClosetPageProps) {
       length: 'regular',
       photo: read.photo,
       ...usualFor(kind),
+      ...cutFromPhoto(read.photo.outline, kind),
     });
     setTaken((list) => [...list, id]);
   };
@@ -274,7 +307,7 @@ export function ClosetPage(props: ClosetPageProps) {
       <section className="rack">
         <h2>ของฉัน {mine.length > 0 && <small>{mine.length} ชิ้น</small>}</h2>
         {mine.length === 0 ? (
-          <p className="empty">ยังไม่มีเสื้อผ้าของคุณ เพิ่มรูปแรกได้เลย ระหว่างนี้ลองกับเสื้อผ้าตัวอย่างด้านล่างก่อนก็ได้</p>
+          <p className="empty">ยังไม่มีเสื้อผ้าของคุณ เพิ่มรูปแรก หรือเลือกแบบกับสีเองจากด้านล่างได้เลย</p>
         ) : (
           <ul className="garments">
             {mine.map((garment) => (
@@ -295,6 +328,8 @@ export function ClosetPage(props: ClosetPageProps) {
         )}
       </section>
 
+      <StylePicker profile={profile} onAdd={(garments) => garments.forEach(onSave)} onTry={onTry} />
+
       <section className="rack">
         <div className="rack-head">
           <h2>เสื้อผ้าตัวอย่าง</h2>
@@ -307,7 +342,7 @@ export function ClosetPage(props: ClosetPageProps) {
           <ul className="garments">
             {samples.map((garment) => (
               <li key={garment.id}>
-                <button type="button" className="garment" onClick={() => onTry(garment)}>
+                <button type="button" className="garment" onClick={() => onTry([garment])}>
                   <GarmentThumb garment={garment} />
                   <span>{garment.name}</span>
                   <small>{SLOT_NAMES[slotOf(garment)]}</small>

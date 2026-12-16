@@ -1,9 +1,15 @@
-import type { GarmentPhoto } from '../types';
+import { distance, rgbToLab, type Lab } from '../color';
+import { readOutline } from '../outline';
+import type { GarmentPhoto, PhotoOutline } from '../types';
 
 /** A garment photo prepared for the figure. */
 export interface PhotoCloth {
   /** The photo with hands, straps and hair in front of the cloth painted over. Has no transparent parts. */
-  front: HTMLCanvasElement;
+  front: ImageData;
+  /** Where the cloth ends in the photo. */
+  outline: PhotoOutline;
+  /** Creases and knit of plain cloth in cm, read from the light and shade in the photo. */
+  relief?: Float32Array;
   /** A piece of plain cloth from the photo that repeats without a seam, for the sleeves, collar and back. */
   swatch: HTMLCanvasElement;
   /** Size of the swatch, as a share of the photo's width and height. */
@@ -200,34 +206,234 @@ function flatten(data: Uint8ClampedArray, width: number, height: number) {
   }
 }
 
+const median = (values: number[]) => [...values].sort((a, b) => a - b)[Math.floor(values.length / 2)] ?? 0;
+
+/** Average brightness around every pixel, over an area larger than creases. Only looks at real cloth. */
+function ambient(light: Float32Array, solid: Uint8Array, width: number, height: number, size: number) {
+  const [columns, rows] = [Math.ceil(width / size) + 1, Math.ceil(height / size) + 1];
+  let sums = new Float32Array(columns * rows);
+  let counts = new Float32Array(columns * rows);
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      if (!solid[y * width + x]) continue;
+      const cell = Math.floor(y / size) * columns + Math.floor(x / size);
+      sums[cell] += light[y * width + x];
+      counts[cell] += 1;
+    }
+  }
+  // Spread until empty cells next to the cloth have a value too.
+  for (let turn = 0; turn < 3; turn++) {
+    const [a, b] = [new Float32Array(sums.length), new Float32Array(sums.length)];
+    for (let j = 0; j < rows; j++) {
+      for (let i = 0; i < columns; i++) {
+        for (const [dx, dy, weight] of [
+          [0, 0, 4],
+          [1, 0, 1],
+          [-1, 0, 1],
+          [0, 1, 1],
+          [0, -1, 1],
+        ]) {
+          const [x, y] = [i + dx, j + dy];
+          if (x < 0 || y < 0 || x >= columns || y >= rows) continue;
+          a[j * columns + i] += sums[y * columns + x] * weight;
+          b[j * columns + i] += counts[y * columns + x] * weight;
+        }
+      }
+    }
+    [sums, counts] = [a, b];
+  }
+  const total = sums.reduce((sum, value) => sum + value, 0) / counts.reduce((sum, value) => sum + value, 1);
+  const at = (i: number, j: number) => {
+    const cell = Math.min(rows - 1, Math.max(0, j)) * columns + Math.min(columns - 1, Math.max(0, i));
+    return counts[cell] > 0 ? sums[cell] / counts[cell] : total;
+  };
+  return (x: number, y: number) => {
+    const [u, v] = [x / size - 0.5, y / size - 0.5];
+    const [i, j] = [Math.floor(u), Math.floor(v)];
+    const [over, down] = [u - i, v - j];
+    return (
+      (at(i, j) * (1 - over) + at(i + 1, j) * over) * (1 - down) +
+      (at(i, j + 1) * (1 - over) + at(i + 1, j + 1) * over) * down
+    );
+  };
+}
+
+/** Share of the cloth that has light and dark close together: high for a print, low for plain cloth with a bow on it. */
+function patterned(spots: number[], local: (i: number) => number, width: number, size: number): number {
+  const cells = new Map<string, number[]>();
+  for (const i of spots) {
+    const key = `${Math.floor((i % width) / size)} ${Math.floor(i / width / size)}`;
+    cells.set(key, [...(cells.get(key) ?? []), local(i)]);
+  }
+  const uneven = [...cells.values()]
+    .filter((values) => values.length > 8)
+    .map((values) => {
+      const middle = values.reduce((sum, value) => sum + value, 0) / values.length;
+      return Math.sqrt(values.reduce((sum, value) => sum + (value - middle) ** 2, 0) / values.length);
+    });
+  return uneven.filter((value) => value > 0.16).length / Math.max(1, uneven.length);
+}
+
+/**
+ * Takes the light of the day the photo was taken out of the cloth, so it can stand in any other light. On plain cloth
+ * the creases become relief; on a print only the slow change from light to dark goes.
+ */
+function delight(
+  data: Uint8ClampedArray,
+  solid: Uint8Array,
+  width: number,
+  height: number,
+  trunk: number,
+): { relief?: Float32Array; other: Uint8Array } {
+  /** On plain cloth: whatever is not that cloth, such as a button, a print or a shirt that shows underneath. */
+  const other = new Uint8Array(width * height);
+  const light = new Float32Array(width * height);
+  for (let i = 0; i < light.length; i++) light[i] = 0.3 * data[i * 4] + 0.59 * data[i * 4 + 1] + 0.11 * data[i * 4 + 2];
+  const around = ambient(light, solid, width, height, Math.max(6, trunk / 9));
+  const labOf = (i: number): Lab => rgbToLab([data[i * 4] / 255, data[i * 4 + 1] / 255, data[i * 4 + 2] / 255]);
+  const picked: number[] = [];
+  const step = Math.max(1, Math.floor(light.length / 5000));
+  for (let i = 0; i < light.length; i += step) if (solid[i]) picked.push(i);
+  if (picked.length < 20) return { other };
+  const labs = picked.map(labOf);
+  const main: Lab = [0, 1, 2].map((k) => median(labs.map((lab) => lab[k]))) as Lab;
+  const middle = median(picked.map((i) => light[i]));
+  /** Dark cloth is mostly noise, so small differences in it count for less. */
+  const FLOOR = 14;
+  const local = (i: number) => (light[i] + FLOOR) / (around(i % width, Math.floor(i / width)) + FLOOR);
+  const tint = (lab: Lab) => distance([0, lab[1], lab[2]], [0, main[1], main[2]]);
+  const alike = picked.filter((_, at) => tint(labs[at]) < 11);
+  const plain = alike.length / picked.length > 0.78 && patterned(alike, local, width, trunk / 5) < 0.45;
+
+  const relief = plain ? new Float32Array(light.length) : undefined;
+  let level = around;
+  if (plain) {
+    // A dark bow must not make the cloth around it look as if it lies in the shade.
+    const cloth = solid.map((cell, i) => (cell && Math.abs(local(i) - 1) < 0.3 && tint(labOf(i)) < 15 ? 1 : 0));
+    level = ambient(light, cloth, width, height, Math.max(6, trunk / 9));
+  }
+  for (let i = 0; i < light.length; i++) {
+    const here = level(i % width, Math.floor(i / width)) + FLOOR;
+    const detail = (light[i] + FLOOR) / here;
+    let gain = (here / (middle + FLOOR)) ** -0.85;
+    if (relief) {
+      // Buttons, prints and bows differ in colour or a lot in brightness, and stay as they are.
+      const apart = tint(labOf(i));
+      const same = Math.exp(-((apart / 11) ** 2)) * Math.exp(-(((detail - 1) / 0.42) ** 4));
+      other[i] = apart > 15 || Math.abs(detail - 1) > 0.36 || here < (middle + FLOOR) * 0.45 ? 1 : 0;
+      gain *= detail ** (-0.62 * same);
+      relief[i] = solid[i] ? (detail - 1) * same : 0;
+    }
+    gain = Math.min(2, Math.max(0.55, gain));
+    for (let c = 0; c < 3; c++) data[i * 4 + c] *= gain;
+  }
+  return { relief: relief && soften(relief, width, height), other };
+}
+
+/** How deep every pixel lies in a hole: 0 on the cloth, 1 from `reach` pixels away from it. */
+function insideOf(solid: Uint8Array, width: number, height: number, reach: number): Float32Array {
+  const depth = new Float32Array(solid.length);
+  const far = reach * 2;
+  const step = (i: number, from: number) => Math.min(depth[i], (from < 0 ? far : depth[from]) + 1);
+  for (let i = 0; i < depth.length; i++) {
+    depth[i] = solid[i] ? 0 : far;
+    if (depth[i]) depth[i] = Math.min(step(i, i % width ? i - 1 : -1), step(i, i - width));
+  }
+  for (let i = width * height - 1; i >= 0; i--) {
+    if (!depth[i]) continue;
+    depth[i] = Math.min(
+      step(i, i % width < width - 1 ? i + 1 : -1),
+      step(i, i + width < depth.length ? i + width : -1),
+    );
+  }
+  return depth.map((value) => Math.min(1, value / reach));
+}
+
+/** Grain of the picture is not a shape in the cloth. */
+function soften(values: Float32Array, width: number, height: number): Float32Array {
+  let from = values;
+  for (let turn = 0; turn < 2; turn++) {
+    const to = new Float32Array(from.length);
+    for (let y = 0; y < height; y++) {
+      for (let x = 0; x < width; x++) {
+        const i = y * width + x;
+        const [a, b] = [x > 0 ? i - 1 : i, x < width - 1 ? i + 1 : i];
+        const [c, d] = [y > 0 ? i - width : i, y < height - 1 ? i + width : i];
+        to[i] = (from[i] * 2 + from[a] + from[b] + from[c] + from[d]) / 6;
+      }
+    }
+    from = to;
+  }
+  return from;
+}
+
 async function prepare(photo: GarmentPhoto): Promise<PhotoCloth> {
   const image = await loadImage(photo.src);
   const { naturalWidth: width, naturalHeight: height } = image;
-  const { canvas: front, pen } = canvasOf(width, height);
+  const { canvas, pen } = canvasOf(width, height);
   pen.drawImage(image, 0, 0);
   const pixels = pen.getImageData(0, 0, width, height);
   trimEdge(pixels.data, width, height, Math.max(2, Math.round(Math.max(width, height) * 0.007)));
+  const solid = Uint8Array.from({ length: width * height }, (_, i) => (pixels.data[i * 4 + 3] > 200 ? 1 : 0));
+  const outline =
+    photo.outline ??
+    readOutline(
+      solid.map((cell) => 1 - cell),
+      width,
+      height,
+      photo,
+    );
   // Read before the holes are filled in.
   const before = pixels.data.slice();
   const look: Look = (x, y) => {
     const at = (Math.floor(y * height) * width + Math.floor(x * width)) * 4;
-    if (x < 0 || x >= 1 || y < 0 || y >= 1 || before[at + 3] < 200) return undefined;
+    if (x < 0 || x >= 1 || y < 0 || y >= 1 || before[at + 3] < 200 || other[at / 4]) return undefined;
     return (before[at] + before[at + 1] + before[at + 2]) / 3;
   };
 
   borrow(pixels.data, width, height, ((photo.left + photo.right) / 2) * width);
+  for (let i = 0; i < solid.length; i++) solid[i] = pixels.data[i * 4 + 3] > 200 ? 1 : 0;
   spread(pixels.data, width, height);
+  const { relief, other } = delight(pixels.data, solid, width, height, (photo.right - photo.left) * width);
   pen.putImageData(pixels, 0, 0);
 
   const { left, top } = patchOf(look, photo);
   const span = photo.right - photo.left;
   const size = { width: Math.max(8, span * PATCH.width * width), height: Math.max(8, PATCH.height * height) };
   const patch = canvasOf(size.width, size.height);
-  patch.pen.drawImage(front, -left * width, -top * height);
+  patch.pen.drawImage(canvas, -left * width, -top * height);
   const cloth = patch.pen.getImageData(0, 0, patch.canvas.width, patch.canvas.height);
+  // Only the cloth itself is repeated; what lies on it is cut out with some room around it.
+  const near = Math.max(1, Math.round(width * 0.006));
+  for (let i = 0; i < patch.canvas.width * patch.canvas.height; i++) {
+    const x = (i % patch.canvas.width) + Math.round(left * width);
+    const y = Math.floor(i / patch.canvas.width) + Math.round(top * height);
+    const marked = [-near, 0, near].some((dy) =>
+      [-near, 0, near].some((dx) => {
+        const [u, v] = [x + dx, y + dy];
+        return u >= 0 && v >= 0 && u < width && v < height && other[v * width + u];
+      }),
+    );
+    if (marked) cloth.data[i * 4 + 3] = 0;
+  }
   spread(cloth.data, patch.canvas.width, patch.canvas.height);
   flatten(cloth.data, patch.canvas.width, patch.canvas.height);
   patch.pen.putImageData(cloth, 0, 0);
+
+  // Large holes get the plain cloth itself, because a smear of colours never looks like cloth.
+  const deep = insideOf(solid, width, height, Math.max(3, Math.round(width * 0.012)));
+  const [wide, tall] = [patch.canvas.width, patch.canvas.height];
+  const mirror = (at: number, size: number) => {
+    const turn = at % (size * 2);
+    return turn < size ? turn : size * 2 - 1 - turn;
+  };
+  for (let i = 0; i < deep.length; i++) {
+    if (!deep[i]) continue;
+    const from = (mirror(Math.floor(i / width), tall) * wide + mirror(i % width, wide)) * 4;
+    for (let c = 0; c < 3; c++) {
+      pixels.data[i * 4 + c] = pixels.data[i * 4 + c] * (1 - deep[i]) + cloth.data[from + c] * deep[i];
+    }
+  }
 
   // Mirrored both ways, so neighbouring copies always meet in the same colour.
   const { canvas: swatch, pen: tile } = canvasOf(patch.canvas.width * 2, patch.canvas.height * 2);
@@ -240,7 +446,13 @@ async function prepare(photo: GarmentPhoto): Promise<PhotoCloth> {
     tile.setTransform(x, 0, 0, y, x < 0 ? swatch.width : 0, y < 0 ? swatch.height : 0);
     tile.drawImage(patch.canvas, 0, 0);
   }
-  return { front, swatch, share: { width: swatch.width / width, height: swatch.height / height } };
+  return {
+    front: pixels,
+    outline,
+    relief,
+    swatch,
+    share: { width: swatch.width / width, height: swatch.height / height },
+  };
 }
 
 const ready = new Map<string, Promise<PhotoCloth>>();

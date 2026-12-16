@@ -1,7 +1,7 @@
 import { clamp } from './body';
 import { applyGrade, chroma, colorName, distance, hexToLab, hue, hueGap, NAMED_COLORS, type Lab } from './color';
 import { slotOf, type Light, type Scene } from './data';
-import type { ButtonState, Garment, Look, Profile, Wearing } from './types';
+import type { ButtonState, Garment, Look, Pattern, Profile, Wearing } from './types';
 
 export interface Context {
   profile: Profile;
@@ -25,6 +25,7 @@ export interface Verdict {
 
 const WEIGHT: Record<Part, number> = { skin: 0.3, pair: 0.3, scene: 0.25, light: 0.15 };
 const NEUTRAL_CHROMA = 15;
+const QUIET: Pattern[] = ['plain', 'denim'];
 
 const isWarm = (lab: Lab) => hue(lab) >= 20 && hue(lab) <= 110;
 const isCool = (lab: Lab) => hue(lab) >= 170 && hue(lab) <= 330;
@@ -97,18 +98,22 @@ function pairHarmony(a: Lab, b: Lab): { score: number; note: string } {
 
 function scorePair(wearing: Wearing): PartScore {
   const worn = pieces(wearing);
+  const suit = { score: 92, note: 'เป็นชุดเข้าเซ็ตสีเดียวกัน ดูเป็นชุดเดียว' };
   let worst = { score: 86, note: 'ชิ้นเดียวจบ สีไม่ตีกัน' };
   let sum = 0;
   let count = 0;
   for (let i = 0; i < worn.length; i++) {
     for (let j = i + 1; j < worn.length; j++) {
-      const result = pairHarmony(hexToLab(worn[i].color), hexToLab(worn[j].color));
+      const [a, b] = [worn[i], worn[j]];
+      const together = a.style !== undefined && a.style === b.style && a.color === b.color;
+      const result = together ? suit : pairHarmony(hexToLab(a.color), hexToLab(b.color));
       sum += result.score;
       count += 1;
       if (count === 1 || result.score < worst.score) worst = result;
     }
   }
-  const busy = worn.filter((garment) => garment.pattern === 'stripe' || garment.pattern === 'check').length > 1;
+  const busy =
+    new Set(worn.filter(({ pattern }) => !QUIET.includes(pattern)).map(({ style, id }) => style ?? id)).size > 1;
   const score = (count ? (sum / count + worst.score) / 2 : worst.score) - (busy ? 14 : 0);
   return { part: 'pair', label: 'สีชุดเข้ากัน', score, note: busy ? 'มีลายชนกันหลายชิ้น เก็บลายไว้ชิ้นเดียวจะดูนิ่งกว่า' : worst.note };
 }
@@ -210,10 +215,15 @@ export function buttonAdvice(wearing: Wearing, context: Context): ButtonAdvice |
   const advise = (state: ButtonState, title: string, why: string) => ({ state, title, why, garment: piece.name });
 
   if (slotOf(piece) === 'outer') {
+    const zip = piece.shape?.details?.some((detail) => detail === 'zip' || detail === 'biker');
     if (light.id === 'night' || light.id === 'cloudy') {
-      return advise('closed', 'กลัดเสื้อคลุม', `${light.name}เห็นรายละเอียดด้านในน้อย ทรงที่กลัดแล้วอ่านง่ายกว่าในรูป`);
+      return advise(
+        'closed',
+        zip ? 'รูดซิปเสื้อคลุม' : 'กลัดเสื้อคลุม',
+        `${light.name}เห็นรายละเอียดด้านในน้อย ทรงที่กลัดแล้วอ่านง่ายกว่าในรูป`,
+      );
     }
-    return advise('open', 'ไม่ต้องกลัด', 'ปล่อยเปิดให้เห็นตัวใน เกิดเส้นแนวตั้งกลางตัว ช่วงตัวดูยาวขึ้น');
+    return advise('open', zip ? 'ไม่ต้องรูดซิป' : 'ไม่ต้องกลัด', 'ปล่อยเปิดให้เห็นตัวใน เกิดเส้นแนวตั้งกลางตัว ช่วงตัวดูยาวขึ้น');
   }
   if (piece.fit === 'loose' && (scene.id === 'sea' || scene.id === 'forest' || scene.id === 'mountain')) {
     return advise('open', 'ไม่ต้องกลัด ใส่เสื้อยืดขาวด้านใน', `ตัวหลวมเปิดคลุมจะพลิ้วในฉาก${scene.name} ดูเป็นธรรมชาติ`);
@@ -226,6 +236,20 @@ export function buttonAdvice(wearing: Wearing, context: Context): ButtonAdvice |
   }
   return advise('relaxed', 'ปลดกระดุมบน 1–2 เม็ด', 'เปิดช่วงคอให้ดูยาวขึ้น และไม่เป็นทางการเกินไปในรูปเที่ยว');
 }
+
+/** Cropped, very long, flared and ribbed tops are made to hang outside. */
+function canTuck({ length, shape }: Garment): boolean {
+  const { hem = 0.5, flare, details } = shape ?? {};
+  return length !== 'short' && hem > 0.45 && hem < 0.6 && !flare && !details?.includes('rib');
+}
+
+/** Wide because the user said so, or because the style is. */
+const isWide = ({ fit, shape }: Garment) =>
+  fit === 'loose' || Math.max(0, ...(shape?.leg ?? []).map(([, room]) => room)) >= 5;
+
+/** Ends around the middle of the calf. */
+const endsAtCalf = ({ length, shape }: Garment) =>
+  length === 'regular' && (shape?.hem === undefined || (shape.hem > 0.76 && shape.hem < 0.88));
 
 export interface ShapeTip {
   title: string;
@@ -240,15 +264,15 @@ export function shapeTips(wearing: Wearing, look: Look, { profile }: Context): S
   const short = profile.height < (profile.figure === 'f' ? 158 : 168);
 
   if (top && bottom) {
-    const canTuck = top.length !== 'short' && look.button !== 'open';
-    if (!look.tuck && canTuck && (short || bottom.fit === 'loose' || bottom.kind === 'skirt')) {
+    const tucks = canTuck(top) && look.button !== 'open';
+    if (!look.tuck && tucks && (short || isWide(bottom) || bottom.kind === 'skirt')) {
       tips.push({
         title: 'ใส่เสื้อไว้ในขอบเอว',
         why: short ? 'เห็นแนวเอวสูงขึ้น ช่วงขาจึงดูยาวขึ้น' : 'ช่วงล่างมีน้ำหนักอยู่แล้ว เก็บชายเสื้อให้เห็นเอวจะสมดุลกว่า',
         apply: { tuck: true },
       });
     }
-    if (top.fit === 'loose' && bottom.fit === 'loose') {
+    if (top.fit === 'loose' && isWide(bottom)) {
       tips.push({ title: 'ให้หลวมแค่ครึ่งเดียว', why: 'ตอนนี้หลวมทั้งบนและล่าง เปลี่ยนชิ้นหนึ่งเป็นทรงพอดีหรือเข้ารูปจะเห็นทรงชัดขึ้น' });
     }
     if (profile.shape === 'hip' && bottom.fit === 'slim') {
@@ -261,7 +285,7 @@ export function shapeTips(wearing: Wearing, look: Look, { profile }: Context): S
   if (profile.shape === 'middle') {
     tips.push({ title: 'เลือกผ้าทิ้งตัว ไม่รัดช่วงกลาง', why: 'เสื้อทรงพอดีคู่กับเสื้อคลุมเปิดหน้า ให้เส้นแนวตั้งที่ต่อเนื่อง' });
   }
-  if (dress && dress.length === 'regular' && short) {
+  if (dress && endsAtCalf(dress) && short) {
     tips.push({ title: 'เดรสยาวเหนือเข่าหรือยาวถึงข้อเท้า', why: 'ความยาวกลางน่องตัดช่วงขาตรงจุดที่กว้าง ขาจะดูสั้นลง' });
   }
   if (tips.length === 0) tips.push({ title: 'ทรงนี้สมดุลแล้ว', why: 'สัดส่วนบนกับล่างรับกันดี ไม่ต้องปรับเพิ่ม' });
@@ -286,7 +310,7 @@ export function matchSets(garments: Garment[], context: Context, count = 8): Set
     const button: ButtonState = outer ? 'open' : 'relaxed';
     for (const top of bySlot('top')) {
       for (const bottom of bySlot('bottom')) {
-        const tuck = top.length !== 'short' && (bottom.kind === 'skirt' || bottom.fit === 'loose');
+        const tuck = canTuck(top) && (bottom.kind === 'skirt' || isWide(bottom));
         add({ topId: top.id, bottomId: bottom.id, outerId: outer?.id, button, tuck });
       }
     }
