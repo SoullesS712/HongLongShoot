@@ -7,7 +7,9 @@ import type { ButtonState, Garment, Profile, Wearing } from '../types';
 import { fabricOf, sleeveCloth, trimTexture, trunkCloth, type Area, type Cloth, type ClothJob } from './cloth';
 import { assemble, cutOf, pose, type Piece } from './assemble';
 import { mannequin } from './mannequin';
-import { build, type Mesh } from './solid';
+import { mirror, smooth, type Surfaces } from './hang';
+import { hang, recall } from './hanging';
+import type { Mesh } from './solid';
 
 /** How matt a cloth is. */
 const ROUGH = { leather: 0.45, satin: 0.52 };
@@ -21,6 +23,8 @@ export interface Outfit {
 }
 
 export interface BuiltFigure {
+  /** The cloth hangs the way it will stay. */
+  settled: boolean;
   group: THREE.Group;
   dispose: () => void;
 }
@@ -64,23 +68,20 @@ function geometryOf(mesh: Mesh, area?: Area): THREE.BufferGeometry {
   return geometry;
 }
 
-/** The left limb: mirrored positions with the triangles turned round so they still face outwards. */
-function mirror(mesh: Mesh): Mesh {
-  const flip = (source: Float32Array, size: number) => source.map((value, i) => (i % size === 0 ? -value : value));
-  const turn = (index: number[]) => index.map((_, i) => index[i - (i % 3) + [0, 2, 1][i % 3]]);
-  return {
-    positions: flip(mesh.positions, 3),
-    flat: flip(mesh.flat, 2),
-    front: turn(mesh.front),
-    back: turn(mesh.back),
-    normals: mesh.normals && flip(mesh.normals, 3),
-  };
-}
-
-export async function buildFigure({ profile, wearing, button, tuck }: Outfit): Promise<BuiltFigure> {
+/**
+ * Dresses the mannequin. A quick figure does not wait for cloth that still has to be draped. Nothing comes back when
+ * another outfit was asked for in the meantime.
+ */
+export async function buildFigure(
+  { profile, wearing, button, tuck }: Outfit,
+  quick = false,
+): Promise<BuiltFigure | undefined> {
   const layers = withBasics(layersOf(wearing, button, tuck));
   const body = pose(buildBody(profile), layers);
   const pieces = assemble(body, layers);
+  const hung = recall(body, layers) ?? (quick ? undefined : await hang(body, layers));
+  if (!hung && !quick) return undefined;
+  const surfaces = hung ?? smooth(pieces);
   const group = new THREE.Group();
   const trash: { dispose: () => void }[] = [];
   const keep = <T extends { dispose: () => void }>(item: T): T => {
@@ -111,8 +112,8 @@ export async function buildFigure({ profile, wearing, button, tuck }: Outfit): P
       }),
     );
 
-  const addPiece = async ({ garment, upper, button: state, tucked, trunk, paired, sleeve, trims }: Piece) => {
-    const mesh = build(trunk);
+  const addPiece = async (piece: Piece, { trunk: mesh, sleeve: right, trims: sewn }: Surfaces) => {
+    const { garment, upper, button: state, tucked, trunk, paired, trims } = piece;
     const meshes = paired ? [mesh, mirror(mesh)] : [mesh];
     const job: ClothJob = { garment, body, area: areaOf(meshes), button: state, tucked, upper };
     const cut = upper ? cutOf(body, garment, state, trunk) : undefined;
@@ -121,12 +122,11 @@ export async function buildFigure({ profile, wearing, button, tuck }: Outfit): P
     const materials = sides.map((side) => clothOf(side, garment));
     for (const part of meshes) add(geometryOf(part, job.area), materials);
 
-    if (sleeve) {
-      const right = build(sleeve);
+    if (right) {
       const area = areaOf([right]);
       addMesh(right, clothOf(sleeveCloth({ ...job, area }, fabric), garment), true, area);
     }
-    for (const { mesh: trim, paired: both, facing } of trims?.cloth ?? []) {
+    for (const { mesh: trim, paired: both, facing } of sewn?.cloth ?? []) {
       const area = areaOf([trim]);
       // The lapels of a dinner jacket are faced with satin.
       const satin = facing && has(garment, 'satin');
@@ -136,12 +136,12 @@ export async function buildFigure({ profile, wearing, button, tuck }: Outfit): P
       addMesh(trim, keep(new THREE.MeshStandardMaterial({ map, roughness, side: THREE.DoubleSide })), both, area);
     }
     // A photo shows its own buttons.
-    if (trims?.buttons.length && (garment.flat || !garment.photo)) {
+    if (sewn?.buttons.length && (garment.flat || !garment.photo)) {
       const dark = hexToLab(garment.color)[0] < 45;
       const material = keep(
         new THREE.MeshStandardMaterial({ color: shade(garment.color, dark ? 0.32 : -0.16), roughness: 0.35 }),
       );
-      for (const disc of trims.buttons) addMesh(disc, material);
+      for (const disc of sewn.buttons) addMesh(disc, material);
     }
   };
 
@@ -155,8 +155,8 @@ export async function buildFigure({ profile, wearing, button, tuck }: Outfit): P
     for (const { mesh, paired } of mannequin(body, { sleeve, hem: lowest.trunk.from })) addMesh(mesh, skin, paired);
   };
 
-  for (const piece of pieces) await addPiece(piece);
+  for (const [i, piece] of pieces.entries()) await addPiece(piece, surfaces[i]);
   addBody();
 
-  return { group, dispose: () => trash.forEach((item) => item.dispose()) };
+  return { group, settled: Boolean(hung), dispose: () => trash.forEach((item) => item.dispose()) };
 }

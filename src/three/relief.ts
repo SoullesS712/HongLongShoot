@@ -33,6 +33,8 @@ export interface Relief {
 }
 
 const PIXELS = 512;
+/** The larger folds are real: the cloth is draped. These only add the small ones between them. */
+const PAINTED = 0.45;
 const DEPTH = { slim: 0.65, regular: 1, loose: 1.4 };
 
 /** The same garment always gets the same creases. */
@@ -94,7 +96,7 @@ class Heights {
         const off = ((x - x1) * dy - (y - y1) * dx) / length - bend * arch;
         // Wider towards the far end, the way cloth opens up away from where it is held.
         const size = wide * (0.75 + t * 0.5);
-        return high * arch ** 0.8 * (bell(off / size) - 0.5 * bell((off - 1.7 * size) / size));
+        return high * PAINTED * arch ** 0.8 * (bell(off / size) - 0.5 * bell((off - 1.7 * size) / size));
       },
     );
   }
@@ -413,7 +415,7 @@ function creaseBottom(map: Heights, { garment, body, area, side }: ReliefJob) {
       }
     }
     map.crease(s * (x + w * 0.5), crotch - 4, s * (x + w * 0.35), hem + 8, 1.8, 0.26 * deep, roll(-1, 1));
-    if (garment.pattern !== 'denim') map.crease(s * x, hip - 2, s * x, hem - 6, 0.45, 0.2);
+    if (garment.pattern !== 'denim') map.crease(s * x, hip - 2, s * x, hem - 6, 0.45, 0.36);
   }
 }
 

@@ -180,21 +180,23 @@ export default function Stage3D({ profile, wearing, button, tuck, light, onReady
   useEffect(() => {
     let stale = false;
     const next = JSON.parse(outfit) as Pick<Stage3DProps, 'profile' | 'wearing' | 'button' | 'tuck'>;
-    buildFigure(next)
-      .then((figure) => {
-        if (stale || !room.current) {
-          figure.dispose();
-          return;
-        }
-        room.current.setFigure(figure, next.profile.height);
-        // Runs in the same frame, right after the drawing it waits for.
-        requestAnimationFrame(() => {
-          if (stale) return;
-          setReady(true);
-          onReady();
-        });
-      })
-      .catch(onFail);
+    const show = (figure?: BuiltFigure) => {
+      if (stale || !room.current) {
+        figure?.dispose();
+        return;
+      }
+      if (!figure) return;
+      room.current.setFigure(figure, next.profile.height);
+      // Runs in the same frame, right after the drawing it waits for.
+      requestAnimationFrame(() => {
+        if (stale) return;
+        setReady(true);
+        onReady();
+      });
+      // The smooth cut answers at once; the same clothes with their folds follow when they are ready.
+      if (!figure.settled) buildFigure(next).then(show).catch(onFail);
+    };
+    buildFigure(next, true).then(show).catch(onFail);
     return () => {
       stale = true;
     };

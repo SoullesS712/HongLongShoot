@@ -51,6 +51,8 @@ export interface Solid {
   from: number;
   to: number;
   rows: number;
+  /** Vertices per ring, a multiple of four. */
+  around?: number;
   /** Chest shape: two soft lobes on the body, one smooth front on cloth. */
   cloth: boolean;
   capTop?: boolean;
@@ -267,7 +269,7 @@ export const opposite = (solid: Solid): Solid => ({
 
 /** Turns a solid into triangles, split into front and back halves. */
 export function build(solid: Solid): Mesh {
-  const { section, from, to, rows } = solid;
+  const { section, from, to, rows, around = SEGMENTS } = solid;
   const positions: number[] = [];
   const flat: number[] = [];
   const front: number[] = [];
@@ -276,8 +278,8 @@ export function build(solid: Solid): Mesh {
     // Cloth turned in at a flared hem follows the flare.
     const at = Math.max(y, y + up);
     const ring = section(at);
-    for (let step = 0; step < SEGMENTS; step++) {
-      const point = pointAt(solid, at, (step / SEGMENTS) * Math.PI * 2);
+    for (let step = 0; step < around; step++) {
+      const point = pointAt(solid, at, (step / around) * Math.PI * 2);
       const keep = inwards ? 1 - inwards / Math.max(1, Math.hypot(point.x - ring.x, point.z - ring.z)) : 1;
       positions.push(ring.x + (point.x - ring.x) * keep, y + up, ring.z + (point.z - ring.z) * keep);
       flat.push(point.flat, y);
@@ -291,13 +293,13 @@ export function build(solid: Solid): Mesh {
   }
   const heights = Array.from({ length: rows + 1 }, (_, row) => from + ((to - from) * row) / rows);
   heights.forEach((y) => addRow(y));
-  const at = (row: number, step: number) => row * SEGMENTS + (step % SEGMENTS);
+  const at = (row: number, step: number) => row * around + (step % around);
   for (let row = 0; row < rows + lip; row++) {
     const joined = row >= lip && (solid.half?.share(heights[row - lip]) ?? 0) > 0.999;
-    for (let step = 0; step < SEGMENTS; step++) {
+    for (let step = 0; step < around; step++) {
       // Nothing to draw on the inside of the seam where the two halves meet.
-      if (joined && step >= SEGMENTS / 4 && step < (SEGMENTS * 3) / 4) continue;
-      const side = step < SEGMENTS / 2 ? front : back;
+      if (joined && step >= around / 4 && step < (around * 3) / 4) continue;
+      const side = step < around / 2 ? front : back;
       side.push(at(row, step), at(row + 1, step), at(row, step + 1));
       side.push(at(row, step + 1), at(row + 1, step), at(row + 1, step + 1));
     }
@@ -307,8 +309,8 @@ export function build(solid: Solid): Mesh {
     const centre = positions.length / 3;
     positions.push(ring.x, y, ring.z);
     flat.push(solid.pattern?.x ?? ring.x, y);
-    for (let step = 0; step < SEGMENTS; step++) {
-      const side = step < SEGMENTS / 2 ? front : back;
+    for (let step = 0; step < around; step++) {
+      const side = step < around / 2 ? front : back;
       if (up) side.push(at(row, step), centre, at(row, step + 1));
       else side.push(at(row, step), at(row, step + 1), centre);
     }
